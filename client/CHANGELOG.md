@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.1](https://github.com/FilOzone/foc-observer/compare/foc-observer-v1.1.0...foc-observer-v1.1.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cli:** display query notices in human-readable mode ([#183](https://github.com/FilOzone/foc-observer/issues/183)) ([211d957](https://github.com/FilOzone/foc-observer/commit/211d957e0cd7ebdd6503075ca8ea075cd728bc34))
+* **cli:** label estimated row counts ([#184](https://github.com/FilOzone/foc-observer/issues/184)) ([768f4b1](https://github.com/FilOzone/foc-observer/commit/768f4b18180123f6d011e4d484a505f3c929f09e))
+* **cli:** report missing tables from describe ([#182](https://github.com/FilOzone/foc-observer/issues/182)) ([77a9f39](https://github.com/FilOzone/foc-observer/commit/77a9f39caedf13368a4278e61aece82b971dd935))
+
 ## [1.1.0](https://github.com/FilOzone/foc-observer/compare/foc-observer-v1.0.0...foc-observer-v1.1.0) (2026-11-23)
 
 

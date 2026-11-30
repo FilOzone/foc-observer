@@ -1,6 +1,6 @@
 {
   "name": "@filoz/foc-observer",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "MCP stdio server and CLI for querying FOC (Filecoin Onchain Cloud) historical and live chain data and DealBot data.",
   "author": "Rod Vagg <rod@vagg.org>",
   "license": "Apache-2.0 OR MIT",
