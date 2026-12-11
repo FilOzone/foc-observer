@@ -143,6 +143,7 @@ services:
       FOC_CALIBNET_RPC_URL: ${CALIBNET_RPC_URL:?}
       FOC_MAINNET_QUERY_DATABASE_URL: postgres://foc_observer_query@postgres-mainnet:5432/ponder
       FOC_MAINNET_RPC_URL: ${MAINNET_RPC_URL:?}
+      FOC_SERVER_BEARER_TOKEN:
       BETTERSTACK_CH_USER: ${BETTERSTACK_CH_USER:-}
       BETTERSTACK_CH_PASSWORD: ${BETTERSTACK_CH_PASSWORD:-}
     logging:

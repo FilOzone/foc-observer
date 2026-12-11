@@ -109,7 +109,7 @@ Analytical tools require `i_have_read_the_system_context: true`. Call `get_syste
 
 ## Security model
 
-A deployment serves an unauthenticated public API: anyone who can reach it can run read-only SQL over the indexed tables (`POST /sql`, `query_sql`) and call every route and tool, from any origin.
+The HTTP API is public by default. Set [`FOC_SERVER_BEARER_TOKEN`](server/README.md#http-authentication) to require a shared Bearer token for REST and MCP. Callers with access can run read-only SQL over the indexed tables (`POST /sql`, `query_sql`) and call every route and tool.
 
 **Limits.** Up to 50,000 SQL characters, 30 seconds per statement, 10,000 result rows and 16 MiB of compact result JSON. PostgreSQL checks each SELECT row against 4 MiB of record text before transfer. Each network has a 12-connection pool. Select fewer or smaller columns for a row-size error; paginate for a result-size error.
 
