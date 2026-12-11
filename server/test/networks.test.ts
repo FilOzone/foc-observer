@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { getNetworkConfig, resolveNetworkFromEnv, ALL_NETWORKS } from "../src/networks.js"
+import { ALL_NETWORKS, getEnabledNetworks, getNetworkConfig, resolveNetworkFromEnv } from "../src/networks.js"
 
 describe("getNetworkConfig", () => {
   test("calibnet has correct chain ID", () => {
@@ -68,5 +68,27 @@ describe("resolveNetworkFromEnv", () => {
     process.env.FOC_NETWORK = "bogus"
     expect(resolveNetworkFromEnv()).toBe("calibnet")
     delete process.env.FOC_NETWORK
+  })
+})
+
+describe("getEnabledNetworks", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  test("serves both networks by default", () => {
+    vi.stubEnv("FOC_ENABLED_NETWORKS", undefined)
+    expect(getEnabledNetworks()).toEqual(["calibnet", "mainnet"])
+  })
+
+  test("reads a single enabled network from the environment", () => {
+    vi.stubEnv("FOC_ENABLED_NETWORKS", "mainnet")
+    expect(getEnabledNetworks()).toEqual(["mainnet"])
+  })
+
+  test("parses a comma-separated list", () => {
+    expect(getEnabledNetworks("calibnet, mainnet")).toEqual(["calibnet", "mainnet"])
+  })
+
+  test.each(["", "mainnet,", "unknown", "mainnet,mainnet"])("rejects invalid configuration %j", (value) => {
+    expect(() => getEnabledNetworks(value)).toThrow(/FOC_ENABLED_NETWORKS/)
   })
 })

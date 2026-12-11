@@ -65,6 +65,34 @@ describe("public request boundaries", () => {
     }
   })
 
+  test("rejects requests for a network outside the deployment", async () => {
+    const { app, ponderClients, contractReaders } = fixture()
+    const response = await app.request("/metrics/network/calibnet")
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: 'Network "calibnet" not configured.' })
+
+    vi.stubEnv("FOC_API_URL", "https://example.invalid")
+    const client = new Client({ name: "network-test", version: "1" })
+    const server = createMcpServer(ponderClients, contractReaders)
+    const [local, remote] = InMemoryTransport.createLinkedPair()
+    try {
+      await server.connect(remote)
+      await client.connect(local)
+      const { tools } = await client.listTools()
+      const stats = tools.find((tool) => tool.name === "get_dealbot_stats")
+      expect(stats?.inputSchema.properties?.network).toMatchObject({ enum: ["mainnet"] })
+      const result = await client.callTool({
+        name: "list_tables",
+        arguments: { network: "calibnet" },
+      })
+      expect(result.isError).toBe(true)
+    } finally {
+      await client.close()
+      await server.close()
+      vi.unstubAllEnvs()
+    }
+  })
+
   test("redacts database permission failures", async () => {
     const { app, querySql } = fixture()
     querySql.mockRejectedValueOnce({
