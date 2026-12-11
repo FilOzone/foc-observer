@@ -8,7 +8,6 @@
 import { Hono, type Context } from "hono"
 import { routePath } from "hono/route"
 import { bodyLimit } from "hono/body-limit"
-import { cors } from "hono/cors"
 import type { PonderClient, SqlSizeMetrics } from "./ponder-client.js"
 import { ContractReader } from "./contract-reader.js"
 import type { DealbotClient } from "./dealbot-client.js"
@@ -47,7 +46,6 @@ export function createRoutes(backends: Backends): Hono {
   const app = new Hono()
 
   app.onError((err, c) => errorResponse(c, err))
-  app.use("*", cors())
 
   // Request logging
   app.use("*", async (c, next) => {

@@ -85,6 +85,7 @@ Claude Code/Desktop
 |--------|----------|-------------|
 | `--api-url <url>` | Yes* | foc-observer server URL (e.g. `https://your-server.example.com`) |
 | `FOC_API_URL` env | Yes* | Same, as environment variable. `--api-url` takes precedence. |
+| `FOC_API_TOKEN` env | No | Bearer token for servers that require authentication. Used by the CLI and stdio proxy. |
 | `FOC_NETWORK` env | No | Default network for CLI commands (`mainnet` or `calibnet`, default: `mainnet`) |
 
 *One of `--api-url` or `FOC_API_URL` must be provided.

@@ -8,7 +8,9 @@
 
 import { serve } from "@hono/node-server"
 import { Hono } from "hono"
+import { cors } from "hono/cors"
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
+import { createBearerAuth } from "./bearer-auth.js"
 import { PonderClient } from "./ponder-client.js"
 import { ContractReader } from "./contract-reader.js"
 import { BetterStackClient } from "./betterstack-client.js"
@@ -55,6 +57,9 @@ app.onError((err, c) => {
   logBackendError("http", "request", err)
   return c.json({ error: "Request failed." }, 500)
 })
+app.use("*", cors())
+const auth = createBearerAuth(process.env.FOC_SERVER_BEARER_TOKEN)
+if (auth) app.use("*", auth)
 
 // Mount REST routes
 app.route("/", restApp)

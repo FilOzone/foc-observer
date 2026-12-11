@@ -1,12 +1,12 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
+import { createMcpTransport } from "./mcp-client.js"
 import { VERSION } from "./version.js"
 
 export async function serveProxy(mcpUrl: string): Promise<void> {
-  const remoteTransport = new StreamableHTTPClientTransport(new URL(mcpUrl))
+  const remoteTransport = createMcpTransport(mcpUrl)
   const remoteClient = new Client({ name: "foc-observer-proxy", version: VERSION })
   await remoteClient.connect(remoteTransport)
 

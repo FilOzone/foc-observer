@@ -22,11 +22,21 @@ function getDefaultMcpUrl(): string | undefined {
     : undefined
 }
 
+export function createMcpTransport(mcpUrl: string): StreamableHTTPClientTransport {
+  const token = process.env.FOC_API_TOKEN
+  if (token !== undefined && !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+    throw new Error("FOC_API_TOKEN must be a non-empty Bearer token when set.")
+  }
+  return new StreamableHTTPClientTransport(new URL(mcpUrl), token ? {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  } : undefined)
+}
+
 export async function createMcpClient(mcpUrl?: string): Promise<Client> {
   const url = mcpUrl ?? getDefaultMcpUrl()
   if (!url) throw new Error("FOC_API_URL environment variable is required")
 
-  const transport = new StreamableHTTPClientTransport(new URL(url))
+  const transport = createMcpTransport(url)
   const client = new Client({ name: "foc-observer-cli", version: VERSION })
   await client.connect(transport)
   return client

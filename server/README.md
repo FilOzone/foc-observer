@@ -20,6 +20,12 @@ Private HTTP API server and remote MCP endpoint for FOC observability. Not publi
 
 Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN` is a utility command: the server checks the size of the returned plan after the driver receives it. Both paths use the SQL input and transaction limits. Response limits do not bound PostgreSQL work, so `generate_series` and array, JSON and string aggregation are disabled. Numeric aggregates remain available. Return separate rows and aggregate in the client.
 
+## HTTP authentication
+
+Set `FOC_SERVER_BEARER_TOKEN` in the server's environment to require `Authorization: Bearer <token>` on REST and MCP requests, including `/status`. Bearer authentication is optional when the variable is unset. A blank or malformed value prevents startup. Browser CORS preflight requests are answered before authentication.
+
+Use a separate random token for each environment. For Kubernetes, inject it from a Secret and store any Git-backed Secret manifest encrypted. Clients should connect over HTTPS. With the CLI or stdio proxy, supply the token as `FOC_API_TOKEN` in the client environment.
+
 ## Development
 
 ```bash

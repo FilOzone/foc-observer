@@ -1,6 +1,6 @@
 # foc-observer agent guide
 
-foc-observer indexes the contract events of FOC (Filecoin Onchain Cloud) into Postgres and serves them, with live contract state and service-quality metrics, to AI agents over MCP and to people over REST. Deployments are public and unauthenticated, and anyone can run SQL against them, so the query path is a security boundary as much as a feature.
+foc-observer indexes the contract events of FOC (Filecoin Onchain Cloud) into Postgres and serves them, with live contract state and service-quality metrics, to AI agents over MCP and to people over REST. Deployments are public by default and can require a shared Bearer token. The query path is a security boundary for every caller.
 
 Current code, CI and the linked repository documentation are authoritative.
 
@@ -34,7 +34,7 @@ Current code, CI and the linked repository documentation are authoritative.
 
 ## Security constraints
 
-Every REST route and MCP tool is public and unauthenticated. Treat every path parameter, query parameter, header, tool argument and SQL string as hostile.
+Treat every path parameter, query parameter, header, tool argument and SQL string as hostile, including on deployments that require a Bearer token.
 
 - **Caller input never becomes query text.** The server's SQL takes values as `$n` parameters through `queryInternal(sql, params)`. Parse a caller identifier before use with `inputs.ts` (`parseAddress`, `parseUint256`, `parseWeeks`) or an equally strict check. Anything that has to go into GraphQL text, a ClickHouse query or an upstream URL needs a parser first, because those paths don't bind parameters. The only dynamic SQL text is fixed fragments the server selects by key, such as `PROVING_FILTERS` in `proving-client.ts`.
 - **All event-table SQL goes through `validateSql`**, whoever wrote it. The exceptions are `PonderClient`'s fixed catalog queries (`listTables`, `describeTable`, `checkQueryRole`), which are static apart from a bound table name in `describeTable`.
