@@ -28,6 +28,15 @@ describe("getNetworkConfig", () => {
     expect(getNetworkConfig("calibnet").queryDatabaseUrl).toBeUndefined()
   })
 
+  test("uses the configured query views schema and indexer owner", () => {
+    vi.stubEnv("FOC_DB_VIEWS_SCHEMA", "foc-observer")
+    vi.stubEnv("FOC_DB_INDEXER_OWNER", "indexer")
+    expect(getNetworkConfig("mainnet")).toMatchObject({
+      queryViewsSchema: "foc-observer",
+      queryIndexerOwner: "indexer",
+    })
+  })
+
   afterEach(() => {
     vi.unstubAllEnvs()
   })

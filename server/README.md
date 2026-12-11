@@ -46,10 +46,19 @@ npm start        # Starts on FOC_SERVER_PORT (requires Postgres, Lotus, .env con
 
 ## Configuration
 
-All via environment variables. See `../.env.example` for the full list. Key variables:
+All via environment variables. See `../.env.example` for the full list. Key variables for the default Compose layout:
 
 - `FOC_SERVER_PORT`: HTTP port
 - `FOC_API_URL`: Public URL (used in agent context for dashboard examples)
 - `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, only listed public event views are readable, and the role has no memberships, application schema creation privileges or write access
 - `FOC_CALIBNET_RPC_URL` / `FOC_MAINNET_RPC_URL`: Lotus RPC endpoints
 - `BETTERSTACK_CH_USER` / `BETTERSTACK_CH_PASSWORD`: Optional, enables DealBot metrics
+
+### Custom views schema
+
+Set these on the server process when connecting to an externally provisioned views schema. They apply to every enabled network. Each network still takes its own database URL and RPC URL.
+
+- `FOC_DB_VIEWS_SCHEMA`: Schema containing the published event views. Defaults to `public`, with backing tables in `data_v<version>` schemas. A custom name such as `foc-observer` uses backing schemas named `<views-schema>-<pod-template-hash>`.
+- `FOC_DB_INDEXER_OWNER`: Expected PostgreSQL owner of the views and backing tables. Defaults to `ponder`. Use `indexer` for the FilOzone indexers database.
+
+For a FilOzone deployment, use `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_INDEXER_OWNER=indexer`. Provision `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the allowed views before starting the server. The startup check uses the role's effective privileges, including privileges inherited from PostgreSQL's `PUBLIC` role.
