@@ -49,6 +49,9 @@ import { TABLES } from "./schema-defs.js"
 /** The role provisioned by postgres/provision.sh; the only one the server serves SQL as. */
 export const QUERY_ROLE = "foc_observer_query"
 export const PONDER_OWNER_ROLE = "ponder"
+const DEFAULT_VIEWS_SCHEMA = "public"
+const DATABASE_IDENTIFIER = /^[a-z_][a-z0-9_-]{0,62}$/
+const QUERY_SEARCH_PATH_SQL = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), true)"
 
 /**
  * Role attributes read by PonderClient.checkQueryRole. Schema lists exclude pg_* and
@@ -70,12 +73,14 @@ export interface QueryRoleAttributes {
   member_of: string[]
   /** Schemas where the role can create objects. */
   create_schemas: string[]
-  /** Schemas other than public that the role can use. */
+  /** Whether the configured views schema exists and can be used by the role. */
+  views_schema_usage: boolean
+  /** Schemas other than the configured views schema that the role can use. */
   usage_schemas: string[]
   /** Relations the role can read, including their relation kind and column-level grants. */
   read_relations: string[]
-  /** Readable public views that Ponder did not publish as direct data_vN projections. */
-  invalid_public_views: string[]
+  /** Readable views that the indexer did not publish as direct projections. */
+  invalid_views: string[]
   /** Schemas holding a relation the role owns or can write to, at table or column level. */
   write_schemas: string[]
 }
@@ -85,11 +90,11 @@ const QUERY_ROLE_SQL = `
     SELECT oid, nspname FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
   ),
-  readable_public_views AS (
+  readable_views AS (
     SELECT c.oid, c.relname
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname = $1
       AND c.relkind = 'v'
       AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
   )
@@ -101,8 +106,9 @@ const QUERY_ROLE_SQL = `
       WHERE m.member = r.oid ORDER BY 1
     ) AS member_of,
     ARRAY(SELECT nspname::text FROM app_schemas WHERE has_schema_privilege(oid, 'CREATE') ORDER BY 1) AS create_schemas,
+    EXISTS (SELECT 1 FROM app_schemas WHERE nspname = $1 AND has_schema_privilege(oid, 'USAGE')) AS views_schema_usage,
     ARRAY(
-      SELECT nspname::text FROM app_schemas WHERE nspname <> 'public' AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
+      SELECT nspname::text FROM app_schemas WHERE nspname <> $1 AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
     ) AS usage_schemas,
     ARRAY(
       SELECT s.nspname::text || '.' || c.relname::text || ':' || c.relkind::text
@@ -115,8 +121,8 @@ const QUERY_ROLE_SQL = `
       ORDER BY 1
     ) AS read_relations,
     ARRAY(
-      SELECT public_view.relname::text
-      FROM readable_public_views public_view
+      SELECT readable_view.relname::text
+      FROM readable_views readable_view
       WHERE NOT EXISTS (
         SELECT 1
         FROM pg_class view_relation
@@ -128,13 +134,13 @@ const QUERY_ROLE_SQL = `
           AND dependency.deptype = 'n'
         JOIN pg_class source_relation ON source_relation.oid = dependency.refobjid
         JOIN pg_namespace source_namespace ON source_namespace.oid = source_relation.relnamespace
-        WHERE view_relation.oid = public_view.oid
-          AND view_namespace.nspname = 'public'
-          AND view_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = '${PONDER_OWNER_ROLE}')
-          AND source_namespace.nspname ~ '^data_v[0-9]+$'
+        WHERE view_relation.oid = readable_view.oid
+          AND view_namespace.nspname = $1
+          AND view_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = $2)
+          AND source_namespace.nspname ~ $3::text
           AND source_relation.relkind IN ('r', 'p')
-          AND source_relation.relname = public_view.relname
-          AND source_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = '${PONDER_OWNER_ROLE}')
+          AND source_relation.relname = readable_view.relname
+          AND source_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = $2)
           AND NOT EXISTS (
             SELECT 1
             FROM pg_depend other_dependency
@@ -158,7 +164,7 @@ const QUERY_ROLE_SQL = `
           )
       )
       ORDER BY 1
-    ) AS invalid_public_views,
+    ) AS invalid_views,
     ARRAY(
       SELECT DISTINCT s.nspname::text FROM pg_class c JOIN app_schemas s ON s.oid = c.relnamespace
       WHERE c.relowner = r.oid
@@ -172,7 +178,7 @@ const QUERY_ROLE_SQL = `
   WHERE r.rolname = current_user`
 
 /** What makes a role unsafe for serving caller SQL; empty for the provisioned query role. */
-export function queryRoleProblems(attrs: QueryRoleAttributes): string[] {
+export function queryRoleProblems(attrs: QueryRoleAttributes, viewsSchema = DEFAULT_VIEWS_SCHEMA): string[] {
   const problems: string[] = []
   // A login other than the query role means the server holds other credentials,
   // even when the session has switched to the query role.
@@ -187,16 +193,20 @@ export function queryRoleProblems(attrs: QueryRoleAttributes): string[] {
   if (attrs.db_temp) problems.push("TEMPORARY on the database")
   if (attrs.member_of.length > 0) problems.push(`member of ${attrs.member_of.join(", ")}`)
   if (attrs.create_schemas.length > 0) problems.push(`CREATE on schema ${attrs.create_schemas.join(", ")}`)
+  if (viewsSchema !== DEFAULT_VIEWS_SCHEMA && !attrs.views_schema_usage) {
+    problems.push(`cannot use schema ${viewsSchema}`)
+  }
   if (attrs.usage_schemas.length > 0) problems.push(`USAGE on schema ${attrs.usage_schemas.join(", ")}`)
+  const viewsPrefix = `${viewsSchema}.`
   const unexpectedReadableRelations = attrs.read_relations.filter(
     (relation) =>
-      !relation.startsWith("public.") ||
+      !relation.startsWith(viewsPrefix) ||
       !relation.endsWith(":v") ||
-      !Object.hasOwn(TABLES, relation.slice("public.".length, -2)),
+      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2)),
   )
   if (unexpectedReadableRelations.length > 0) problems.push(`can read relations ${unexpectedReadableRelations.join(", ")}`)
-  if (attrs.invalid_public_views.length > 0) {
-    problems.push(`untrusted public views ${attrs.invalid_public_views.join(", ")}`)
+  if (attrs.invalid_views.length > 0) {
+    problems.push(`untrusted ${viewsSchema} views ${attrs.invalid_views.join(", ")}`)
   }
   if (attrs.write_schemas.length > 0) problems.push(`owns or can modify relations in ${attrs.write_schemas.join(", ")}`)
   return problems
@@ -303,6 +313,9 @@ function isRowLimitError(err: unknown): boolean {
 export class PonderClient {
   readonly network: NetworkConfig
   private queryPool: pg.Pool
+  private readonly viewsSchema: string
+  private readonly indexerOwner: string
+  private readonly sourceSchemaPattern: string
 
   constructor(network: NetworkConfig) {
     if (!network.queryDatabaseUrl) {
@@ -311,6 +324,19 @@ export class PonderClient {
       )
     }
     this.network = network
+    this.viewsSchema = network.queryViewsSchema ?? DEFAULT_VIEWS_SCHEMA
+    this.indexerOwner = network.queryIndexerOwner ?? PONDER_OWNER_ROLE
+    if (!DATABASE_IDENTIFIER.test(this.viewsSchema) || this.viewsSchema.startsWith("pg_") ||
+        this.viewsSchema === "information_schema" || this.viewsSchema.length > 52) {
+      throw new Error("FOC_DB_VIEWS_SCHEMA must be a non-system PostgreSQL identifier of at most 52 characters.")
+    }
+    if (!DATABASE_IDENTIFIER.test(this.indexerOwner)) {
+      throw new Error("FOC_DB_INDEXER_OWNER must be a PostgreSQL role name.")
+    }
+    // Kubernetes writes each rollout to its own pod-template-hash schema.
+    this.sourceSchemaPattern = this.viewsSchema === DEFAULT_VIEWS_SCHEMA
+      ? "^data_v[0-9]+$"
+      : `^${this.viewsSchema}-[a-z0-9]{1,10}$`
     this.queryPool = new pg.Pool({
       connectionString: network.queryDatabaseUrl,
       max: POOL_SIZE,
@@ -326,10 +352,10 @@ export class PonderClient {
 
   /** The connected query role and anything that makes it unsafe for serving caller SQL. */
   async checkQueryRole(): Promise<{ role: string; problems: string[] }> {
-    const { rows } = await this.queryPool.query(QUERY_ROLE_SQL)
+    const { rows } = await this.queryPool.query(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
     const attrs = rows[0] as QueryRoleAttributes | undefined
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
-    return { role: attrs.role, problems: queryRoleProblems(attrs) }
+    return { role: attrs.role, problems: queryRoleProblems(attrs, this.viewsSchema) }
   }
 
   /** @deprecated Use validateSql from sql-validator.ts directly */
@@ -347,7 +373,7 @@ export class PonderClient {
     const client = await this.acquire()
     try {
       await client.query("BEGIN TRANSACTION READ ONLY")
-      await client.query("SET LOCAL search_path TO public")
+      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
       const result = await client.query(sql, [...params])
       await client.query("COMMIT")
       const columns = result.fields.map((f) => f.name)
@@ -399,7 +425,7 @@ export class PonderClient {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
       // Limit multi-fetch transactions, but let a single slow statement cancel first.
       await client.query("SET LOCAL transaction_timeout = '60s'")
-      await client.query("SET LOCAL search_path TO public")
+      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
 
       if (isExplain) {
         // EXPLAIN is a utility statement and PostgreSQL cannot declare a cursor
@@ -469,9 +495,7 @@ export class PonderClient {
   }
 
   async listTables(): Promise<TableInfo[]> {
-    // rowCount is a planner estimate, not COUNT(*): public holds views over the
-    // data_v* schema, so read pg_class.reltuples, resolved via pg_rewrite/pg_depend
-    // to the backing table(s) for views (MAX across a join).
+    // Resolve views to their backing tables for the planner's row estimate (MAX across a join).
     const result = await this.queryRaw(`
       SELECT rel.relname AS name,
         rel.relkind AS kind,
@@ -485,10 +509,10 @@ export class PonderClient {
                WHERE rw.ev_class = rel.oid
              ), 0) END AS row_estimate
       FROM pg_class rel
-      JOIN pg_namespace n ON n.oid = rel.relnamespace AND n.nspname = 'public'
+      JOIN pg_namespace n ON n.oid = rel.relnamespace AND n.nspname = $1
       WHERE rel.relkind IN ('r', 'v')
       ORDER BY rel.relname
-    `)
+    `, [this.viewsSchema])
 
     const tables: TableInfo[] = []
     for (const row of result.rows as Record<string, unknown>[]) {
@@ -509,9 +533,9 @@ export class PonderClient {
     const result = await this.queryRaw(
       `SELECT column_name, data_type, is_nullable
        FROM information_schema.columns
-       WHERE table_schema = 'public' AND table_name = $1
+       WHERE table_schema = $1 AND table_name = $2
        ORDER BY ordinal_position`,
-      [tableName]
+      [this.viewsSchema, tableName]
     )
 
     const notes = columnNotes(tableName)

@@ -358,7 +358,8 @@ describe("query role check", () => {
     create_schemas: [],
     usage_schemas: [],
     read_relations: [],
-    invalid_public_views: [],
+    views_schema_usage: true,
+    invalid_views: [],
     write_schemas: [],
   }
 
@@ -381,7 +382,7 @@ describe("query role check", () => {
       create_schemas: ["public"],
       usage_schemas: ["data_v3", "ponder_sync"],
       read_relations: ["public.fp_deposit:v"],
-      invalid_public_views: ["fp_deposit"],
+      invalid_views: ["fp_deposit"],
       write_schemas: ["data_v3", "public"],
     })).toEqual([
       'logged in as "ponder", not foc_observer_query',
@@ -407,7 +408,7 @@ describe("query role check", () => {
   })
 
   test("rejects a readable view Ponder did not publish", () => {
-    expect(queryRoleProblems({ ...RESTRICTED, invalid_public_views: ["fp_deposit"] })).toEqual([
+    expect(queryRoleProblems({ ...RESTRICTED, invalid_views: ["fp_deposit"] })).toEqual([
       "untrusted public views fp_deposit",
     ])
   })
@@ -431,6 +432,9 @@ describe("query role check", () => {
       role: "foc_observer_query",
       problems: ["USAGE on schema ponder_sync"],
     })
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("WHERE r.rolname = current_user"))
+    expect(mockQuery).toHaveBeenCalledWith(
+      expect.stringContaining("WHERE r.rolname = current_user"),
+      ["public", "ponder", "^data_v[0-9]+$"],
+    )
   })
 })
