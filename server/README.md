@@ -29,6 +29,10 @@ npm test         # 115+ offline tests, no services needed
 npm start        # Starts on FOC_SERVER_PORT (requires Postgres, Lotus, .env configured)
 ```
 
+## Container image
+
+The [Server Image workflow](../.github/workflows/server-image.yml) publishes `ghcr.io/filozone/foc-observer-server` with `master` and `sha-<commit>` tags. Deployment manifests can pin the digest printed in the workflow summary. Use the [database grant manifest](../postgres/public-relations.sql) from the same commit.
+
 ## Key source files
 
 | File | Purpose |
