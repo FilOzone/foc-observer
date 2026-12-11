@@ -71,7 +71,12 @@ export function createRoutes(backends: Backends): Hono {
     return { reader, network }
   }
 
-  // Health check, all networks
+  function getConfiguredNetwork(network: string): NetworkName {
+    if (!validNetwork(network)) throw new InputError("Invalid network.")
+    if (!backends.ponderClients.has(network)) throw new InputError(`Network "${network}" not configured.`)
+    return network
+  }
+
   app.get("/status", async (c) => {
     const statuses = await Promise.all(
       [...backends.ponderClients.entries()].map(async ([name, client]) => {
@@ -239,8 +244,7 @@ export function createRoutes(backends: Backends): Hono {
   const betterstack = backends.betterstack
 
   app.get("/metrics/providers/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     if (!betterstack?.isConfigured()) return c.json({ error: "BetterStack metrics not configured." }, 503)
     const hours = Number(c.req.query("hours") ?? "72")
     const bucket = c.req.query("bucket")
@@ -258,8 +262,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/metrics/provider/:network/:id", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     if (!betterstack?.isConfigured()) return c.json({ error: "BetterStack metrics not configured." }, 503)
     const providerId = c.req.param("id")
     const hours = Number(c.req.query("hours") ?? "72")
@@ -273,8 +276,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/metrics/network/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     if (!betterstack?.isConfigured()) return c.json({ error: "BetterStack metrics not configured." }, 503)
     const hours = Number(c.req.query("hours") ?? "72")
     try {
@@ -340,8 +342,7 @@ export function createRoutes(backends: Backends): Hono {
   const subgraph = backends.subgraph
 
   app.get("/proving/goldsky/provider/:network/:address", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     const weeks = Number(c.req.query("weeks") ?? "4")
     try {
       const health = await subgraph.getProviderProvingHealth(network, c.req.param("address"), weeks)
@@ -353,8 +354,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/proving/goldsky/providers/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     try {
       const providers = await subgraph.getProviders(network)
       return c.json({ network, source: "goldsky-subgraph", providers })
@@ -368,8 +368,7 @@ export function createRoutes(backends: Backends): Hono {
   const { dealbot } = backends
 
   app.get("/dealbot/stats/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     try {
       return c.json(await dealbot.getNetworkStats(network))
     } catch (err) {
@@ -378,8 +377,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/dealbot/providers/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     try {
       return c.json(await dealbot.getProviderMetrics(network))
     } catch (err) {
@@ -388,8 +386,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/dealbot/provider/:network/:addr", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     const preset = (c.req.query("preset") ?? "7d") as string
     try {
       return c.json(await dealbot.getProviderWindow(network, c.req.param("addr"), preset))
@@ -399,8 +396,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/dealbot/daily/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     const days = Number(c.req.query("days") ?? "7")
     try {
       return c.json(await dealbot.getDailyMetrics(network, days))
@@ -410,8 +406,7 @@ export function createRoutes(backends: Backends): Hono {
   })
 
   app.get("/dealbot/failures/:network", async (c) => {
-    const network = c.req.param("network")
-    if (!validNetwork(network)) return c.json({ error: "Invalid network." }, 400)
+    const network = getConfiguredNetwork(c.req.param("network"))
     try {
       const [deals, retrievals] = await Promise.all([
         dealbot.getFailedDealsSummary(network),

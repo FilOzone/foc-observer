@@ -22,10 +22,6 @@ import { PublicError, publicErrorMessage } from "./public-error.js"
 import { MAX_SQL_LENGTH } from "./sql-validator.js"
 import { logBackendError, logMcp, logSql } from "./logger.js"
 
-const networkEnum = z.enum(["calibnet", "mainnet"]).describe(
-  "Which Filecoin network to query. Calibnet is the test network (high proving frequency, test data). Mainnet is production (real money, real storage providers).",
-)
-
 const decimalId = z.string().regex(/^\d{1,78}$/, "Expected a decimal uint256.")
 const address = z.string().regex(/^0x[0-9a-fA-F]{40}$/, "Expected an EVM address.")
 const affirmation = z.preprocess(
@@ -79,6 +75,9 @@ export function createMcpServer(
   dealbot = new DealbotClient(),
 ): McpServer {
   const { instructions, systemContext } = resolveSystemContext()
+  const networkEnum = z.enum([...ponderClients.keys()]).describe(
+    "Which Filecoin network to query. Calibnet is the test network (high proving frequency, test data). Mainnet is production (real money, real storage providers).",
+  )
 
   function getPonder(network: NetworkName) {
     const client = ponderClients.get(network)
@@ -143,7 +142,7 @@ export function createMcpServer(
   }))
 
   server.registerTool("get_status", {
-    description: "Check which FOC Observer databases are reachable on mainnet and calibnet. Returns table counts and estimated rows, not chain sync height.",
+    description: "Check which configured FOC Observer databases are reachable. Returns table counts and estimated rows, not chain sync height.",
   }, logged("get_status", async () => {
     const statuses = await Promise.all(
       [...ponderClients.values()].map((c) => c.getStatus()),
