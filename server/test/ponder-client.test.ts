@@ -422,14 +422,14 @@ describe("query role check", () => {
     expect(queryRoleProblems({ ...RESTRICTED, login: "ponder" })).toEqual(['logged in as "ponder", not foc_observer_query'])
   })
 
-  test("checkQueryRole reads the connected role", async () => {
+  test("checkQueryRole rejects access to the RPC cache schema", async () => {
     mockQuery.mockReset()
-    mockQuery.mockResolvedValueOnce({ rows: [{ ...RESTRICTED, usage_schemas: ["ponder_sync"] }] })
+    mockQuery.mockResolvedValueOnce({ rows: [{ ...RESTRICTED, usage_schemas: ["ponder_rpc_cache_1"] }] })
     const client = new PonderClient(QUERY_CONFIG)
 
     await expect(client.checkQueryRole()).resolves.toEqual({
       role: "foc_observer_query",
-      problems: ["USAGE on schema ponder_sync"],
+      problems: ["USAGE on schema ponder_rpc_cache_1"],
     })
     expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("WHERE r.rolname = current_user"))
   })

@@ -12,7 +12,8 @@ This runbook is written for an operator or agent with shell access to the deploy
 - **Grants follow a manifest.** The `postgres-query-role` provisioner installs `postgres/public-relations.sql` and `bootstrap.sql` in both databases. An event trigger grants `SELECT` on each listed view as Ponder creates it. The server refuses to start if the role can read a view outside its own table list (`TABLES` in its `schema-defs.ts`), or a `public` view that isn't a direct projection of a `data_vN` table. Treat the server image and the provisioner's manifest as one unit, from one commit, promoted and rolled back together.
 - **One provisioner and one server serve both networks.** A candidate's manifest and server must keep working for the network you aren't reindexing.
 - **Progress is in checkpoints.** Each schema has `_ponder_checkpoint` with `latest_checkpoint` and `finalized_checkpoint` per chain. These are 75-digit strings whose digits 27 to 42 hold the block number; whole strings compare as positions in the chain.
-- **The RPC cache is shared.** A shadow writer replays cached ranges and fetches only what's missing, but a new event topic needs RPC history from its start block. Ponder fetches `startBlock - 1` at startup, so that block must be available from the deployment's RPC and must not be a null round. A Ponder minor-version upgrade migrates the cache to a new schema on its first start (0.18 uses `ponder_rpc_cache_1`), leaving the old one for the old version, so rollback still works.
+- **Writers on the same cache version share the RPC cache.** A shadow writer replays cached ranges and fetches what's missing, but a new event topic needs RPC history from its start block. Ponder fetches `startBlock - 1` at startup, so that block must be available from the deployment's RPC and must not be a null round.
+- **RPC cache migration from Ponder 0.17.** On first startup, Ponder 0.18 copies reusable cache data from `ponder_sync` to `ponder_rpc_cache_1`. Keep `ponder_sync` for rollback to 0.17.
 - **Preconditions.** `public` must hold Ponder views over `data_vN`. A deployment with event tables in `public` needs a schema migration. Check [credentials and grants](#credential-migration) before reindexing.
 
 ## Helpers
@@ -38,7 +39,7 @@ Confirm, and record in the operation record:
 - `old=$(backing "$net")` is a `data_vN` schema, and `$new` doesn't exist (`SELECT to_regnamespace('data_v2') IS NULL`).
 - The candidate checkout is a separate clone, clean (no modified, staged or untracked files), at a recorded commit.
 - The image IDs of the running `ponder-$net` and `foc-observer` containers, the live checkout's revision, the container mounts and the database backup location.
-- Disk headroom for a second copy of the network's tables and indexes, cache growth and WAL.
+- Disk headroom for a second copy of the network's tables and indexes, cache growth and WAL. If upgrading from 0.17, allow disk space and startup time for the cache copy.
 - The candidate's start blocks: `startBlock - 1` is fetchable from this deployment's RPC.
 
 ## 2. Build the candidate
