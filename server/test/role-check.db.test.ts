@@ -85,18 +85,18 @@ class RoleFixture {
     await this.step("CREATE ROLE indexer NOLOGIN", "DROP ROLE indexer")
     await this.step(`
       CREATE SCHEMA "foc-observer" AUTHORIZATION indexer;
-      CREATE SCHEMA "foc-observer-fbdfd7df8" AUTHORIZATION indexer;
-      CREATE SCHEMA "foc-observer-66df6f6c6f" AUTHORIZATION indexer;
+      CREATE SCHEMA observer_tables_v1 AUTHORIZATION indexer;
+      CREATE SCHEMA observer_tables_v2 AUTHORIZATION indexer;
       CREATE SCHEMA ozone;
       SET ROLE indexer;
-      CREATE TABLE "foc-observer-fbdfd7df8".fp_deposit (id text);
-      INSERT INTO "foc-observer-fbdfd7df8".fp_deposit VALUES ('current');
-      CREATE TABLE "foc-observer-66df6f6c6f".fp_deposit (id text);
-      INSERT INTO "foc-observer-66df6f6c6f".fp_deposit VALUES ('previous');
-      CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM "foc-observer-fbdfd7df8".fp_deposit;
+      CREATE TABLE observer_tables_v1.fp_deposit (id text);
+      INSERT INTO observer_tables_v1.fp_deposit VALUES ('initial');
+      CREATE TABLE observer_tables_v2.fp_deposit (id text);
+      INSERT INTO observer_tables_v2.fp_deposit VALUES ('updated');
+      CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
       RESET ROLE;
       CREATE VIEW ozone.fp_deposit AS SELECT id FROM data_v1.fp_deposit;
-    `, 'DROP SCHEMA "foc-observer", "foc-observer-fbdfd7df8", "foc-observer-66df6f6c6f", ozone CASCADE')
+    `, 'DROP SCHEMA "foc-observer", observer_tables_v1, observer_tables_v2, ozone CASCADE')
     await this.admin.query(`
       REVOKE USAGE ON SCHEMA public FROM ${QUERY_ROLE};
       GRANT USAGE ON SCHEMA "foc-observer" TO ${QUERY_ROLE};
@@ -262,7 +262,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       client = new PonderClient({
         ...getNetworkConfig("mainnet", { queryDatabaseUrl: urlAs(QUERY_ROLE) }),
         queryViewsSchema: "foc-observer",
-        queryIndexerOwner: "indexer",
+        querySourceSchemaPattern: "^observer_tables_v[0-9]+$",
       })
     })
 
@@ -275,15 +275,15 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       expect(await client.checkQueryRole()).toEqual({ role: QUERY_ROLE, problems: [] })
       expect((await client.listTables()).map(({ name }) => name)).toEqual(["fp_deposit"])
       expect((await client.describeTable("fp_deposit")).map(({ name }) => name)).toEqual(["id"])
-      expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "current" }])
-      expect((await client.queryInternal("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "current" }])
+      expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "initial" }])
+      expect((await client.queryInternal("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "initial" }])
 
       await admin.query(`
         CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS
-          SELECT * FROM "foc-observer-66df6f6c6f".fp_deposit;
+          SELECT * FROM observer_tables_v2.fp_deposit;
       `)
       expect(await client.checkQueryRole()).toEqual({ role: QUERY_ROLE, problems: [] })
-      expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "previous" }])
+      expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "updated" }])
     })
 
     test("rejects read access to Ozone", async () => {
@@ -307,12 +307,33 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       }
     })
 
-    test("rejects a view whose owner differs from the configured indexer owner", async () => {
+    test("rejects backing tables outside the configured source pattern", async () => {
+      const other = new PonderClient({ ...client.network, querySourceSchemaPattern: "^unrelated_v[0-9]+$" })
+      try {
+        expect((await other.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
+      } finally {
+        await other.close()
+      }
+    })
+
+    test("rejects a view whose owner differs from an explicit indexer owner", async () => {
       const other = new PonderClient({ ...client.network, queryIndexerOwner: PONDER_OWNER_ROLE })
       try {
         expect((await other.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
       } finally {
         await other.close()
+      }
+    })
+
+    test("accepts an owner override when the views schema has a different owner", async () => {
+      const other = new PonderClient({ ...client.network, queryIndexerOwner: "indexer" })
+      try {
+        await admin.query(`ALTER SCHEMA "foc-observer" OWNER TO ${PONDER_OWNER_ROLE}`)
+        expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
+        expect(await other.checkQueryRole()).toEqual({ role: QUERY_ROLE, problems: [] })
+      } finally {
+        await other.close()
+        await admin.query('ALTER SCHEMA "foc-observer" OWNER TO indexer')
       }
     })
   })

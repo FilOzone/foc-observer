@@ -50,6 +50,7 @@ import { TABLES } from "./schema-defs.js"
 export const QUERY_ROLE = "foc_observer_query"
 export const PONDER_OWNER_ROLE = "ponder"
 const DEFAULT_VIEWS_SCHEMA = "public"
+const DEFAULT_SOURCE_SCHEMA_PATTERN = "^data_v[0-9]+$"
 const DATABASE_IDENTIFIER = /^[a-z_][a-z0-9_-]{0,62}$/
 const QUERY_SEARCH_PATH_SQL = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), true)"
 
@@ -87,8 +88,14 @@ export interface QueryRoleAttributes {
 
 const QUERY_ROLE_SQL = `
   WITH app_schemas AS (
-    SELECT oid, nspname FROM pg_namespace
+    SELECT oid, nspname, nspowner FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
+  ),
+  expected_owner AS (
+    SELECT CASE WHEN $2::name IS NULL
+      THEN (SELECT nspowner FROM app_schemas WHERE nspname = $1)
+      ELSE (SELECT oid FROM pg_roles WHERE rolname = $2::name)
+    END AS oid
   ),
   readable_views AS (
     SELECT c.oid, c.relname
@@ -136,11 +143,11 @@ const QUERY_ROLE_SQL = `
         JOIN pg_namespace source_namespace ON source_namespace.oid = source_relation.relnamespace
         WHERE view_relation.oid = readable_view.oid
           AND view_namespace.nspname = $1
-          AND view_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = $2)
+          AND view_relation.relowner = (SELECT oid FROM expected_owner)
           AND source_namespace.nspname ~ $3::text
           AND source_relation.relkind IN ('r', 'p')
           AND source_relation.relname = readable_view.relname
-          AND source_relation.relowner = (SELECT oid FROM pg_roles WHERE rolname = $2)
+          AND source_relation.relowner = (SELECT oid FROM expected_owner)
           AND NOT EXISTS (
             SELECT 1
             FROM pg_depend other_dependency
@@ -314,7 +321,7 @@ export class PonderClient {
   readonly network: NetworkConfig
   private queryPool: pg.Pool
   private readonly viewsSchema: string
-  private readonly indexerOwner: string
+  private readonly indexerOwner: string | null
   private readonly sourceSchemaPattern: string
 
   constructor(network: NetworkConfig) {
@@ -325,18 +332,18 @@ export class PonderClient {
     }
     this.network = network
     this.viewsSchema = network.queryViewsSchema ?? DEFAULT_VIEWS_SCHEMA
-    this.indexerOwner = network.queryIndexerOwner ?? PONDER_OWNER_ROLE
+    this.indexerOwner = network.queryIndexerOwner ?? (this.viewsSchema === DEFAULT_VIEWS_SCHEMA ? PONDER_OWNER_ROLE : null)
+    this.sourceSchemaPattern = network.querySourceSchemaPattern ?? DEFAULT_SOURCE_SCHEMA_PATTERN
     if (!DATABASE_IDENTIFIER.test(this.viewsSchema) || this.viewsSchema.startsWith("pg_") ||
-        this.viewsSchema === "information_schema" || this.viewsSchema.length > 52) {
-      throw new Error("FOC_DB_VIEWS_SCHEMA must be a non-system PostgreSQL identifier of at most 52 characters.")
+        this.viewsSchema === "information_schema") {
+      throw new Error("FOC_DB_VIEWS_SCHEMA must be a non-system PostgreSQL identifier of at most 63 characters.")
     }
-    if (!DATABASE_IDENTIFIER.test(this.indexerOwner)) {
+    if (this.indexerOwner !== null && !DATABASE_IDENTIFIER.test(this.indexerOwner)) {
       throw new Error("FOC_DB_INDEXER_OWNER must be a PostgreSQL role name.")
     }
-    // Kubernetes writes each rollout to its own pod-template-hash schema.
-    this.sourceSchemaPattern = this.viewsSchema === DEFAULT_VIEWS_SCHEMA
-      ? "^data_v[0-9]+$"
-      : `^${this.viewsSchema}-[a-z0-9]{1,10}$`
+    if (!this.sourceSchemaPattern.trim()) {
+      throw new Error("FOC_DB_SOURCE_SCHEMA_PATTERN must be a non-empty PostgreSQL regular expression.")
+    }
     this.queryPool = new pg.Pool({
       connectionString: network.queryDatabaseUrl,
       max: POOL_SIZE,

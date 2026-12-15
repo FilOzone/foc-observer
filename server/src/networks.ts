@@ -24,6 +24,7 @@ export interface NetworkConfig {
   /** Restricted query role; no default, so a deployment must name it explicitly. */
   queryDatabaseUrl?: string
   queryViewsSchema?: string
+  querySourceSchemaPattern?: string
   queryIndexerOwner?: string
   rpcUrl: string
   subgraphUrl: string
@@ -80,6 +81,7 @@ export function getNetworkConfig(
   const config = { ...DEFAULTS[name], contracts: { ...DEFAULTS[name].contracts } }
   config.queryDatabaseUrl = overrides?.queryDatabaseUrl ?? process.env[`${prefix}QUERY_DATABASE_URL`]
   config.queryViewsSchema = process.env.FOC_DB_VIEWS_SCHEMA
+  config.querySourceSchemaPattern = process.env.FOC_DB_SOURCE_SCHEMA_PATTERN
   config.queryIndexerOwner = process.env.FOC_DB_INDEXER_OWNER
   config.rpcUrl = overrides?.rpcUrl ?? process.env[`${prefix}RPC_URL`] ?? config.rpcUrl
   config.subgraphUrl = overrides?.subgraphUrl ?? process.env[`${prefix}SUBGRAPH_URL`] ?? config.subgraphUrl

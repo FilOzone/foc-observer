@@ -56,9 +56,12 @@ All via environment variables. See `../.env.example` for the full list. Key vari
 
 ### Custom views schema
 
-Set these on the server process when connecting to an externally provisioned views schema. They apply to every enabled network. Each network still takes its own database URL and RPC URL.
+Set these on the server process when connecting to an externally provisioned views schema. They apply to every enabled network. Each network takes its own database URL and RPC URL.
 
-- `FOC_DB_VIEWS_SCHEMA`: Schema containing the published event views. Defaults to `public`, with backing tables in `data_v<version>` schemas. A custom name such as `foc-observer` uses backing schemas named `<views-schema>-<pod-template-hash>`.
-- `FOC_DB_INDEXER_OWNER`: Expected PostgreSQL owner of the views and backing tables. Defaults to `ponder`. Use `indexer` for the FilOzone indexers database.
+- `FOC_DB_VIEWS_SCHEMA`: Schema containing the published event views. Defaults to `public`.
+- `FOC_DB_SOURCE_SCHEMA_PATTERN`: PostgreSQL regular expression for allowed backing schemas. Defaults to `^data_v[0-9]+$`. Use an anchored pattern to limit access to schemas for this indexer.
+- `FOC_DB_INDEXER_OWNER`: Optional override for the expected PostgreSQL owner of the views and backing tables. Defaults to `ponder` for `public` and to the view schema's owner for custom schemas.
 
-For a FilOzone deployment, use `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_INDEXER_OWNER=indexer`. Provision `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the allowed views before starting the server. The startup check uses the role's effective privileges, including privileges inherited from PostgreSQL's `PUBLIC` role.
+For FilOzone, set `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_SOURCE_SCHEMA_PATTERN=^foc-observer-[a-z0-9]{1,10}$`. If the views schema has a different owner from the indexer's objects, set `FOC_DB_INDEXER_OWNER=indexer` as well.
+
+Provision `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the allowed views before starting the server. The startup check uses the role's effective privileges, including privileges inherited from PostgreSQL's `PUBLIC` role.
