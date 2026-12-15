@@ -49,7 +49,8 @@ npm start        # Starts on FOC_SERVER_PORT (requires Postgres, Lotus, .env con
 All via environment variables. See `../.env.example` for the full list. Key variables:
 
 - `FOC_SERVER_PORT`: HTTP port
+- `FOC_ENABLED_NETWORKS`: Comma-separated list of networks served. Defaults to `calibnet,mainnet`. Set `mainnet` or `calibnet` for a single-network deployment.
 - `FOC_API_URL`: Public URL (used in agent context for dashboard examples)
-- `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, only listed public event views are readable, and the role has no memberships, application schema creation privileges or write access
+- `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required for the corresponding enabled network. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, only listed public event views are readable, and the role has no memberships, application schema creation privileges or write access
 - `FOC_CALIBNET_RPC_URL` / `FOC_MAINNET_RPC_URL`: Lotus RPC endpoints
 - `BETTERSTACK_CH_USER` / `BETTERSTACK_CH_PASSWORD`: Optional, enables DealBot metrics

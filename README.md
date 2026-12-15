@@ -194,6 +194,7 @@ All configuration is via `.env`; `.env.example` is the template.
 |----------|----------|-------------|
 | `FOC_API_URL` | Yes | Public URL of your deployment |
 | `FOC_SERVER_PORT` | Yes | HTTP server port |
+| `FOC_ENABLED_NETWORKS` | No | Networks served by the HTTP server, comma-separated (default `calibnet,mainnet`) |
 | `FOC_SERVER_BIND` | No | Address Compose publishes the server on (default `127.0.0.1`) |
 | `FOC_DATABASE_OWNER_PASSWORD` | Yes | Owner login for the indexer and provisioning |
 | `FOC_QUERY_DATABASE_PASSWORD` | Yes | Separate password for the read-only server login |
@@ -208,7 +209,7 @@ All configuration is via `.env`; `.env.example` is the template.
 | `CALIBNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 | `MAINNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 
-Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and `FOC_MAINNET_QUERY_DATABASE_URL` yourself, each as `foc_observer_query`. Neither has a default.
+Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and/or `FOC_MAINNET_QUERY_DATABASE_URL` for the networks served by `FOC_ENABLED_NETWORKS`. Each connection must use the `foc_observer_query` role.
 
 **Remote RPC (e.g. Glif):** set `CALIBNET_RPC_URL` and `MAINNET_RPC_URL`, and start without `lotus-proxy`:
 

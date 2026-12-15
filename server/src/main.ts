@@ -16,18 +16,19 @@ import { DealbotClient } from "./dealbot-client.js"
 import { SubgraphClient } from "./subgraph-client.js"
 import { createRoutes } from "./routes.js"
 import { createMcpServer } from "./mcp-handler.js"
-import { ALL_NETWORKS, getNetworkConfig, type NetworkName } from "./networks.js"
+import { getEnabledNetworks, getNetworkConfig, type NetworkName } from "./networks.js"
 import { logBackendError, logStartup } from "./logger.js"
 import { MAX_REQUEST_BYTES } from "./inputs.js"
 import { initParser } from "./sql-validator.js"
 
 const PORT = Number(process.env.FOC_SERVER_PORT ?? 17824)
+const enabledNetworks = getEnabledNetworks()
 
 const networkConfigs = new Map<NetworkName, import("./networks.js").NetworkConfig>()
 const ponderClients = new Map<NetworkName, PonderClient>()
 const contractReaders = new Map<NetworkName, ContractReader>()
 
-for (const name of ALL_NETWORKS) {
+for (const name of enabledNetworks) {
   const config = getNetworkConfig(name)
   networkConfigs.set(name, config)
   ponderClients.set(name, new PonderClient(config))
@@ -77,7 +78,7 @@ app.on(["GET", "DELETE"], "/mcp", (c) =>
 
 await initParser()
 
-logStartup(PORT, ALL_NETWORKS, !!betterstack)
+logStartup(PORT, enabledNetworks, !!betterstack)
 console.log(`foc-observer server starting on port ${PORT}`)
 
 /** Host of a URL for logs; connection URLs can carry credentials in userinfo, path or query. */

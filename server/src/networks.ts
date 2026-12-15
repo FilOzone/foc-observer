@@ -89,3 +89,14 @@ export function resolveNetworkFromEnv(): NetworkName {
 }
 
 export const ALL_NETWORKS: NetworkName[] = ["calibnet", "mainnet"]
+
+export function getEnabledNetworks(value = process.env.FOC_ENABLED_NETWORKS): NetworkName[] {
+  if (value === undefined) return [...ALL_NETWORKS]
+
+  const names = value.split(",").map((name) => name.trim())
+  const networks = ALL_NETWORKS.filter((name) => names.includes(name))
+  if (networks.length !== names.length) {
+    throw new Error("FOC_ENABLED_NETWORKS must list mainnet and/or calibnet without duplicates.")
+  }
+  return networks
+}
