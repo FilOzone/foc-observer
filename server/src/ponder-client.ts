@@ -76,6 +76,8 @@ export interface QueryRoleAttributes {
   create_schemas: string[]
   /** Whether the configured views schema exists and can be used by the role. */
   views_schema_usage: boolean
+  /** A missing owner cannot be detected from the views while a schema is empty. */
+  owner_exists: boolean
   /** Schemas other than the configured views schema that the role can use. */
   usage_schemas: string[]
   /** Relations the role can read, including their relation kind and column-level grants. */
@@ -106,6 +108,7 @@ const QUERY_ROLE_SQL = `
       AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
   )
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
+    (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
     has_database_privilege(current_database(), 'CREATE') AS db_create,
     has_database_privilege(current_database(), 'TEMPORARY') AS db_temp,
     ARRAY(
@@ -362,7 +365,11 @@ export class PonderClient {
     const { rows } = await this.queryPool.query(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
     const attrs = rows[0] as QueryRoleAttributes | undefined
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
-    return { role: attrs.role, problems: queryRoleProblems(attrs, this.viewsSchema) }
+    const problems = queryRoleProblems(attrs, this.viewsSchema)
+    if (this.network.queryIndexerOwner && !attrs.owner_exists) {
+      problems.unshift("the role configured in FOC_DB_INDEXER_OWNER does not exist")
+    }
+    return { role: attrs.role, problems }
   }
 
   /** @deprecated Use validateSql from sql-validator.ts directly */

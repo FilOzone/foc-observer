@@ -316,6 +316,20 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       }
     })
 
+    test("checks an explicit owner before any views are readable", async () => {
+      const other = new PonderClient({ ...client.network, queryIndexerOwner: "not_a_publisher" })
+      await admin.query(`REVOKE SELECT ON "foc-observer".fp_deposit FROM ${QUERY_ROLE}`)
+      try {
+        expect((await other.checkQueryRole()).problems).toEqual([
+          "the role configured in FOC_DB_INDEXER_OWNER does not exist",
+        ])
+        expect((await client.checkQueryRole()).problems).toEqual([])
+      } finally {
+        await admin.query(`GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
+        await other.close()
+      }
+    })
+
     test("rejects a view whose owner differs from an explicit indexer owner", async () => {
       const other = new PonderClient({ ...client.network, queryIndexerOwner: PONDER_OWNER_ROLE })
       try {

@@ -359,6 +359,7 @@ describe("query role check", () => {
     usage_schemas: [],
     read_relations: [],
     views_schema_usage: true,
+    owner_exists: true,
     invalid_views: [],
     write_schemas: [],
   }
@@ -369,6 +370,7 @@ describe("query role check", () => {
 
   test("reports each privilege", () => {
     expect(queryRoleProblems({
+      ...RESTRICTED,
       login: "ponder",
       role: "ponder",
       rolsuper: true,
