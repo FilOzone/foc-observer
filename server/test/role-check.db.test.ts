@@ -286,6 +286,38 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "updated" }])
     })
 
+    test("stays unready before the first publication", async () => {
+      const empty = new PonderClient({ ...client.network, queryViewsSchema: "no_views_yet" })
+      try {
+        await expect(empty.isReady()).resolves.toBe(false)
+      } finally {
+        await empty.close()
+      }
+    })
+
+    test("tracks grants across a Ponder drop and recreate without counting internal views", async () => {
+      await admin.query(`
+        BEGIN;
+        SET LOCAL ROLE indexer;
+        CREATE VIEW "foc-observer"._ponder_meta AS SELECT 1 AS id;
+        DROP VIEW "foc-observer".fp_deposit;
+        CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit;
+        COMMIT;
+      `)
+      try {
+        expect(await client.isReady()).toBe(false)
+        expect(await client.listTables()).toEqual([])
+        await admin.query(`GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
+        expect(await client.isReady()).toBe(true)
+        expect((await client.listTables()).map(({ name }) => name)).toEqual(["fp_deposit"])
+        await admin.query('CREATE VIEW "foc-observer".fp_rail_created AS SELECT 1 AS id')
+        expect(await client.isReady()).toBe(false)
+      } finally {
+        await admin.query(`DROP VIEW IF EXISTS "foc-observer"._ponder_meta, "foc-observer".fp_rail_created;
+          GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
+      }
+    })
+
     test("rejects read access to Ozone", async () => {
       await admin.query(`GRANT USAGE ON SCHEMA ozone TO ${QUERY_ROLE}; GRANT SELECT ON ozone.fp_deposit TO ${QUERY_ROLE}`)
       try {

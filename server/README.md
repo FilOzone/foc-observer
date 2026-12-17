@@ -6,7 +6,7 @@ Private HTTP API server and remote MCP endpoint for FOC observability. Not publi
 
 - **REST API** on port 17824: SQL queries, live contract state, DealBot metrics proxy, proving health proxy
 - **Remote MCP endpoint** at `/mcp`: Streamable HTTP transport for Claude.ai and other MCP clients
-- **20 MCP tools** with embedded domain knowledge about the FOC protocol
+- **22 MCP tools** with embedded domain knowledge about the FOC protocol
 
 ## Data sources
 
@@ -19,6 +19,14 @@ Private HTTP API server and remote MCP endpoint for FOC observability. Not publi
 | DealBot REST API | HTTPS | Failure error classification |
 
 Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN` is a utility command: the server checks the size of the returned plan after the driver receives it. Both paths use the SQL input and transaction limits. Response limits do not bound PostgreSQL work, so `generate_series` and array, JSON and string aggregation are disabled. Numeric aggregates remain available. Return separate rows and aggregate in the client.
+
+## Readiness
+
+`GET /ready` returns 200 when each enabled database has at least one known event
+view and the query role can read every published view on the allow-list. It
+returns 503 during initial backfill, on a database error, or when a view loses
+its grant. Check RPC calls and indexer freshness separately. Use `GET /status`
+for per-network diagnostics.
 
 ## Development
 
@@ -37,7 +45,7 @@ The [Server Image workflow](../.github/workflows/server-image.yml) publishes `gh
 
 | File | Purpose |
 |------|---------|
-| `src/mcp-handler.ts` | 20 MCP tools via `registerTool()` |
+| `src/mcp-handler.ts` | 22 MCP tools via `registerTool()` |
 | `src/routes.ts` | REST API endpoints |
 | `src/ponder-client.ts` | Postgres queries with SQL validation and security |
 | `src/contract-reader.ts` | Live contract reads via viem (`eth_call` to deployed proxies) |

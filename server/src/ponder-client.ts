@@ -417,7 +417,7 @@ export class PonderClient {
     }
   }
 
-  private async queryRaw(sql: string, params?: string[]): Promise<pg.QueryResult> {
+  private async queryRaw(sql: string, params?: (string | string[])[]): Promise<pg.QueryResult> {
     const client = await this.acquire()
     try {
       return await client.query(sql, params)
@@ -508,23 +508,33 @@ export class PonderClient {
     }
   }
 
+  /** Ponder publishes views in a transaction. A recreated view can lose its SELECT grant. */
+  async isReady(): Promise<boolean> {
+    const result = await this.queryRaw(`
+      SELECT bool_and(has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')) AS ready
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($2::name[])
+    `, [this.viewsSchema, Object.keys(TABLES)])
+    // bool_and returns NULL before the first publication.
+    return result.rows[0]?.ready === true
+  }
+
   async listTables(): Promise<TableInfo[]> {
     // Resolve views to their backing tables for the planner's row estimate (MAX across a join).
     const result = await this.queryRaw(`
       SELECT rel.relname AS name,
-        rel.relkind AS kind,
-        CASE WHEN rel.relkind = 'r' THEN GREATEST(rel.reltuples, 0)::bigint
-             ELSE COALESCE((
-               SELECT MAX(GREATEST(t.reltuples, 0))::bigint
-               FROM pg_rewrite rw
-               JOIN pg_depend d ON d.objid = rw.oid
-                 AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
-               JOIN pg_class t ON t.oid = d.refobjid AND t.relkind = 'r'
-               WHERE rw.ev_class = rel.oid
-             ), 0) END AS row_estimate
+        COALESCE((
+          SELECT MAX(GREATEST(t.reltuples, 0))::bigint
+          FROM pg_rewrite rw
+          JOIN pg_depend d ON d.objid = rw.oid AND d.classid = 'pg_rewrite'::regclass
+            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
+          JOIN pg_class t ON t.oid = d.refobjid AND t.relkind IN ('r', 'p')
+          WHERE rw.ev_class = rel.oid
+        ), 0) AS row_estimate
       FROM pg_class rel
       JOIN pg_namespace n ON n.oid = rel.relnamespace AND n.nspname = $1
-      WHERE rel.relkind IN ('r', 'v')
+      WHERE rel.relkind = 'v'
+        AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(rel.oid, 'SELECT')
       ORDER BY rel.relname
     `, [this.viewsSchema])
 
@@ -533,10 +543,8 @@ export class PonderClient {
       const name = row.name as string
       if (!Object.hasOwn(TABLES, name)) continue
 
-      const rowCount = Number((row as Record<string, unknown>).row_estimate ?? 0)
-      const isView = (row.kind as string) === "v"
-      const desc = TABLES[name]?.description ?? (isView ? "(view)" : "")
-      tables.push({ name, rowCount, description: desc })
+      const rowCount = Number(row.row_estimate ?? 0)
+      tables.push({ name, rowCount, description: TABLES[name]!.description })
     }
 
     return tables
