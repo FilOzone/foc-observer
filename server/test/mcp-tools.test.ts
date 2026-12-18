@@ -95,6 +95,13 @@ describe("MCP expected tools", () => {
 })
 
 describe("system context resolution", () => {
+  test.each([
+    " ", "invalid", "file:///tmp/base", "http://test:example@localhost/",
+    "https://example.org/?key=test", "https://example.org/#token",
+  ])("rejects a base URL unsuitable for public instructions", (url) => {
+    expect(() => resolveSystemContext(url)).toThrow(/^FOC_API_URL/)
+  })
+
   test("resolveSystemContext substitutes URLs throughout the full guide", async () => {
     const { instructions, systemContext } = resolveSystemContext("https://example.com/")
     expect(instructions).not.toContain("{{BASE_URL}}")

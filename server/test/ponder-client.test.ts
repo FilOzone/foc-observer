@@ -8,7 +8,7 @@ import { describe, expect, test, vi, beforeAll, beforeEach } from "vitest"
 import { getNetworkConfig } from "../src/networks.js"
 import { InputError } from "../src/inputs.js"
 import { initParser, MAX_ROWS } from "../src/sql-validator.js"
-import { MAX_PG_ROW_BYTES, MAX_RESULT_BYTES, type SqlSizeMetrics } from "../src/ponder-client.js"
+import { MAX_PG_ROW_BYTES, MAX_RESULT_BYTES, type QueryRoleAttributes, type SqlSizeMetrics } from "../src/ponder-client.js"
 
 beforeAll(async () => {
   await initParser()
@@ -354,11 +354,16 @@ describe("query role check", () => {
     rolbypassrls: false,
     db_create: false,
     db_temp: false,
+    in_recovery: false,
+    public_temp: false,
+    standard_public_schema: false,
     member_of: [],
     create_schemas: [],
     usage_schemas: [],
     read_relations: [],
+    selectable_views: [],
     views_schema_usage: true,
+    owner_exists: true,
     invalid_views: [],
     write_schemas: [],
   }
@@ -367,8 +372,55 @@ describe("query role check", () => {
     expect(queryRoleProblems(RESTRICTED)).toEqual([])
   })
 
+  test("only a verified shared standby can use the standard PUBLIC grants", () => {
+    const defaults = {
+      ...RESTRICTED, db_temp: true, public_temp: true, in_recovery: true,
+      usage_schemas: ["public"], standard_public_schema: true,
+    }
+    const check = (attrs: QueryRoleAttributes) => queryRoleProblems(attrs, "observer", "shared-standby")
+    expect(queryRoleProblems(defaults, "observer")).toHaveLength(2)
+    expect(check(defaults)).toEqual([])
+    expect(check({ ...defaults, in_recovery: false })).toContain("FOC_DB_MODE requires a PostgreSQL hot standby")
+    expect(check({ ...defaults, public_temp: false })).toEqual(["TEMPORARY on the database"])
+    expect(check({ ...defaults, standard_public_schema: false })).toEqual(["USAGE on schema public"])
+    const stats = { ...defaults, read_relations: ["public.pg_stat_statements:v", "public.pg_stat_statements_info:v"] }
+    expect(check(stats)).toEqual([])
+    expect(check({ ...stats, standard_public_schema: false })).toHaveLength(2)
+    expect(queryRoleProblems(stats, "observer")).toHaveLength(3)
+    expect(check({ ...defaults, usage_schemas: ["public", "ozone"] })).toEqual(["USAGE on schema ozone"])
+    expect(check({ ...defaults, member_of: ["pg_read_all_data"] })).toContain("member of pg_read_all_data")
+    expect(check({ ...defaults, create_schemas: ["public"] })).toContain("CREATE on schema public")
+    expect(check({ ...defaults, read_relations: ["public.other:r"] })).toContain("can read relations public.other:r")
+  })
+
+  test("discards a promoted connection before sending user SQL", async () => {
+    mockQuery.mockReset().mockResolvedValueOnce({ rows: [{ standby: false }] })
+    mockRelease.mockReset()
+    const client = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode: "shared-standby" })
+    await expect(client.querySql("SELECT 1")).rejects.toThrow(/unavailable/)
+    expect(mockQuery).toHaveBeenCalledTimes(1)
+    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("pg_is_in_recovery"))
+    expect(mockRelease).toHaveBeenCalledWith(true)
+  })
+
+  test("shared standbys accept only trusted Ponder metadata views in the deployment schema", () => {
+    const metadata = {
+      ...RESTRICTED,
+      in_recovery: true,
+      read_relations: ["observer._ponder_meta:v", "observer._ponder_checkpoint:v"],
+    }
+    const check = (attrs: QueryRoleAttributes) => queryRoleProblems(attrs, "observer", "shared-standby")
+    expect(check(metadata)).toEqual([])
+    expect(queryRoleProblems(metadata, "observer")).toHaveLength(1)
+    expect(check({ ...metadata, invalid_views: ["_ponder_meta"] })).toEqual(["untrusted observer views _ponder_meta"])
+    for (const relation of ["observer._ponder_meta:r", "observer._ponder_other:v", "ozone._ponder_checkpoint:v"]) {
+      expect(check({ ...metadata, read_relations: [relation] })).toEqual([`can read relations ${relation}`])
+    }
+  })
+
   test("reports each privilege", () => {
     expect(queryRoleProblems({
+      ...RESTRICTED,
       login: "ponder",
       role: "ponder",
       rolsuper: true,

@@ -6,8 +6,14 @@
  */
 
 function resolveUrl(baseUrl?: string): string {
-  const url = baseUrl ?? process.env.FOC_API_URL
+  const url = (baseUrl ?? process.env.FOC_API_URL)?.trim()
   if (!url) throw new Error("FOC_API_URL environment variable is required (or pass baseUrl to resolveSystemContext)")
+  // The base URL is included verbatim in the instructions sent to every MCP client.
+  const parsed = URL.parse(url)
+  if (!parsed || !["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password ||
+      parsed.search || parsed.hash) {
+    throw new Error("FOC_API_URL must be an HTTP(S) base URL without credentials, query parameters or a fragment.")
+  }
   return url.replace(/\/+$/, "")
 }
 
@@ -63,7 +69,7 @@ Use released/deployed code for rules, especially across version boundaries:
 - PDPVerifier: https://raw.githubusercontent.com/FilOzone/pdp/main/README.md
 - Deployments: https://github.com/FilOzone/filecoin-services/blob/main/service_contracts/deployments.json
 - Release evidence and execution receipts: https://github.com/FilOzone/filecoin-services/releases
-- REST API: {{BASE_URL}}`
+- Server: {{BASE_URL}}`
 export const SYSTEM_CONTEXT = `# FOC Protocol Mechanics
 
 Use the network and release at the epoch in question. FWSS service rules do not apply to every PDP listener or FilecoinPay operator. The specs describe rules; events show observed behavior. Use deployed source: https://github.com/FilOzone/filecoin-services/tree/v1.6.0/service_contracts/src/modules (FWSS), https://github.com/FilOzone/pdp (proofs), https://github.com/FilOzone/filecoin-pay/blob/main/SPEC.md (rails), https://github.com/FilOzone/SessionKeyRegistry (delegation).
@@ -607,7 +613,7 @@ Compare indexed metadata volume across batches: SELECT tx_hash, COUNT(*) AS piec
 
 ## Building dashboards
 
-REST mirrors MCP, with CORS and public access. POST queries to {{BASE_URL}}/sql; read \`/providers/:network\`, \`/dataset/:network/:id\`, \`/rail/:network/:id\`, \`/metrics/*\`, \`/proving/*\`, \`/dealbot/*\`. SQL: 10,000 rows, 4 MiB per SELECT row (Postgres text), 16 MiB result JSON. Narrow columns or paginate on size errors. Build series and collect strings, arrays or JSON client-side; count/sum/avg work in SQL. DealBot-backed sample counts run ~10-15% below DealBot's database due to Prometheus counter aggregation; rates are accurate. Claude.ai sandboxed artifacts need the Anthropic API with this MCP server attached (CSP blocks direct fetch); standalone HTML and hosted apps can fetch directly.
+Some deployments expose only MCP. Where REST is enabled, POST queries to {{BASE_URL}}/sql; read \`/providers/:network\`, \`/dataset/:network/:id\`, \`/rail/:network/:id\`, \`/metrics/*\`, \`/proving/*\`, \`/dealbot/*\`. SQL: 10,000 rows, 4 MiB per SELECT row (Postgres text), 16 MiB result JSON. Narrow columns or paginate on size errors. Build series and collect strings, arrays or JSON client-side; count/sum/avg work in SQL. DealBot-backed sample counts run ~10-15% below DealBot's database due to Prometheus counter aggregation; rates are accurate. Claude.ai sandboxed artifacts need the Anthropic API with this MCP server attached (CSP blocks direct fetch); standalone HTML and hosted apps can fetch directly.
 
 ## Block explorers
 

@@ -20,9 +20,11 @@ import { getEnabledNetworks, getNetworkConfig, type NetworkName } from "./networ
 import { logBackendError, logStartup } from "./logger.js"
 import { MAX_REQUEST_BYTES } from "./inputs.js"
 import { initParser } from "./sql-validator.js"
+import { resolveSystemContext } from "./system-context.js"
 
 const PORT = Number(process.env.FOC_SERVER_PORT ?? 17824)
 const enabledNetworks = getEnabledNetworks()
+const mcpContext = resolveSystemContext()
 
 const networkConfigs = new Map<NetworkName, import("./networks.js").NetworkConfig>()
 const ponderClients = new Map<NetworkName, PonderClient>()
@@ -62,7 +64,7 @@ app.route("/", restApp)
 
 // MCP endpoint (Streamable HTTP transport, stateless)
 app.post("/mcp", async (c) => {
-  const mcpServer = createMcpServer(ponderClients, contractReaders, betterstack, subgraph, dealbot)
+  const mcpServer = createMcpServer(ponderClients, contractReaders, betterstack, subgraph, dealbot, mcpContext)
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, maxRequestBodySize: MAX_REQUEST_BYTES })
   await mcpServer.connect(transport)
   const response = await transport.handleRequest(c.req.raw)
@@ -97,8 +99,12 @@ for (const [name, client] of ponderClients) {
   let check: { role: string; problems: string[] }
   try {
     check = await client.checkQueryRole()
-  } catch {
-    console.error(`${name}: refusing to start, cannot verify the query role. Check ${envVar} and Postgres availability.`)
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "2201B") {
+      console.error(`${name}: refusing to start, invalid PostgreSQL regular expression in FOC_DB_SOURCE_SCHEMA_PATTERN.`)
+    } else {
+      console.error(`${name}: refusing to start, cannot verify the query role. Check ${envVar} and Postgres availability.`)
+    }
     process.exit(1)
   }
   if (check.problems.length > 0) {

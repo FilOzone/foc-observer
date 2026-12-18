@@ -73,8 +73,8 @@ export function createMcpServer(
   betterstack?: BetterStackClient,
   subgraph?: SubgraphClient,
   dealbot = new DealbotClient(),
+  { instructions, systemContext } = resolveSystemContext(),
 ): McpServer {
-  const { instructions, systemContext } = resolveSystemContext()
   const networkEnum = z.enum([...ponderClients.keys()]).describe(
     "Which Filecoin network to query. Calibnet is the test network (high proving frequency, test data). Mainnet is production (real money, real storage providers).",
   )

@@ -19,6 +19,21 @@ function fixture() {
 }
 
 describe("public request boundaries", () => {
+  test("readiness requires every enabled database and keeps failures private", async () => {
+    const { app, ponderClients } = fixture()
+    const ready = { isReady: async () => true } as unknown as PonderClient
+    ponderClients.set("mainnet", ready)
+    expect((await app.request("/ready")).status).toBe(200)
+    ponderClients.set("calibnet", { isReady: async () => false } as unknown as PonderClient)
+    expect((await app.request("/ready")).status).toBe(503)
+    ponderClients.set("calibnet", ready)
+    expect((await app.request("/ready")).status).toBe(200)
+    ponderClients.set("mainnet", { isReady: async () => { throw new Error("private database details") } } as unknown as PonderClient)
+    const response = await app.request("/ready")
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({ ready: false })
+  })
+
   test("rejects large SQL bodies before parsing, with or without Content-Length", async () => {
     const { app, querySql } = fixture()
     const body = JSON.stringify({ sql: " ".repeat(330_000), network: "mainnet" })

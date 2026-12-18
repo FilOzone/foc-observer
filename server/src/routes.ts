@@ -77,6 +77,17 @@ export function createRoutes(backends: Backends): Hono {
     return network
   }
 
+  app.get("/ready", async (c) => {
+    try {
+      const checks = await Promise.all([...backends.ponderClients.values()].map(client => client.isReady()))
+      const ready = checks.length > 0 && checks.every(Boolean)
+      return c.json({ ready }, ready ? 200 : 503)
+    } catch (err) {
+      logBackendError("rest", "ready", err)
+      return c.json({ ready: false }, 503)
+    }
+  })
+
   app.get("/status", async (c) => {
     const statuses = await Promise.all(
       [...backends.ponderClients.entries()].map(async ([name, client]) => {

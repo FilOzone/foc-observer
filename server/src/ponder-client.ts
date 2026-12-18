@@ -70,23 +70,31 @@ export interface QueryRoleAttributes {
   rolbypassrls: boolean
   db_create: boolean
   db_temp: boolean
+  in_recovery: boolean
+  public_temp: boolean
+  /** PUBLIC usage with no objects except PostgreSQL's own statement statistics. */
+  standard_public_schema: boolean
   /** Roles this role is a direct member of, built-in or custom. */
   member_of: string[]
   /** Schemas where the role can create objects. */
   create_schemas: string[]
   /** Whether the configured views schema exists and can be used by the role. */
   views_schema_usage: boolean
+  /** A missing owner cannot be detected from the views while a schema is empty. */
+  owner_exists: boolean
   /** Schemas other than the configured views schema that the role can use. */
   usage_schemas: string[]
   /** Relations the role can read, including their relation kind and column-level grants. */
   read_relations: string[]
+  /** Published views with full table-level SELECT, excluding partial column grants. */
+  selectable_views: string[]
   /** Readable views that the indexer did not publish as direct projections. */
   invalid_views: string[]
   /** Schemas holding a relation the role owns or can write to, at table or column level. */
   write_schemas: string[]
 }
 
-const QUERY_ROLE_SQL = `
+export const QUERY_ROLE_SQL = `
   WITH app_schemas AS (
     SELECT oid, nspname, nspowner FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
@@ -97,6 +105,13 @@ const QUERY_ROLE_SQL = `
       ELSE (SELECT oid FROM pg_roles WHERE rolname = $2::name)
     END AS oid
   ),
+  -- Verify extension membership from the catalogs. Names alone are not proof of origin.
+  statement_stats AS (
+    SELECT e.oid FROM pg_extension e
+    JOIN pg_roles owner ON owner.oid = e.extowner AND owner.rolsuper
+    JOIN app_schemas n ON n.oid = e.extnamespace AND n.nspname = 'public'
+    WHERE e.extname = 'pg_stat_statements'
+  ),
   readable_views AS (
     SELECT c.oid, c.relname
     FROM pg_class c
@@ -106,8 +121,28 @@ const QUERY_ROLE_SQL = `
       AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
   )
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
+    (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
     has_database_privilege(current_database(), 'CREATE') AS db_create,
     has_database_privilege(current_database(), 'TEMPORARY') AS db_temp,
+    pg_catalog.pg_is_in_recovery() AS in_recovery,
+    has_database_privilege('public', current_database(), 'TEMPORARY') AS public_temp,
+    EXISTS (
+      SELECT FROM app_schemas n WHERE n.nspname = 'public'
+        AND has_schema_privilege('public', n.oid, 'USAGE')
+        AND NOT EXISTS (
+          SELECT FROM pg_depend d
+          WHERE d.refclassid = 'pg_namespace'::regclass AND d.refobjid = n.oid
+            -- Default privilege entries describe grants for future objects.
+            AND d.classid <> 'pg_default_acl'::regclass
+            AND NOT (d.classid = 'pg_extension'::regclass AND d.objid IN (SELECT oid FROM statement_stats))
+            AND NOT EXISTS (
+              SELECT FROM pg_depend member
+              WHERE member.classid = d.classid AND member.objid = d.objid
+                AND member.deptype = 'e' AND member.refclassid = 'pg_extension'::regclass
+                AND member.refobjid IN (SELECT oid FROM statement_stats)
+            )
+        )
+    ) AS standard_public_schema,
     ARRAY(
       SELECT g.rolname::text FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
       WHERE m.member = r.oid ORDER BY 1
@@ -127,6 +162,9 @@ const QUERY_ROLE_SQL = `
         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT')))
       ORDER BY 1
     ) AS read_relations,
+    ARRAY(
+      SELECT relname::text FROM readable_views WHERE has_table_privilege(oid, 'SELECT')
+    ) AS selectable_views,
     ARRAY(
       SELECT readable_view.relname::text
       FROM readable_views readable_view
@@ -185,7 +223,11 @@ const QUERY_ROLE_SQL = `
   WHERE r.rolname = current_user`
 
 /** What makes a role unsafe for serving caller SQL; empty for the provisioned query role. */
-export function queryRoleProblems(attrs: QueryRoleAttributes, viewsSchema = DEFAULT_VIEWS_SCHEMA): string[] {
+export function queryRoleProblems(
+  attrs: QueryRoleAttributes,
+  viewsSchema = DEFAULT_VIEWS_SCHEMA,
+  mode: NetworkConfig["queryDatabaseMode"] = "strict",
+): string[] {
   const problems: string[] = []
   // A login other than the query role means the server holds other credentials,
   // even when the session has switched to the query role.
@@ -197,20 +239,32 @@ export function queryRoleProblems(attrs: QueryRoleAttributes, viewsSchema = DEFA
   if (attrs.rolreplication) problems.push("REPLICATION")
   if (attrs.rolbypassrls) problems.push("BYPASSRLS")
   if (attrs.db_create) problems.push("CREATE on the database")
-  if (attrs.db_temp) problems.push("TEMPORARY on the database")
+  // A PostgreSQL hot standby prohibits temporary tables even with the default PUBLIC grant.
+  const standby = mode === "shared-standby" && attrs.in_recovery
+  if (mode === "shared-standby" && !standby) problems.push("FOC_DB_MODE requires a PostgreSQL hot standby")
+  if (attrs.db_temp && !(standby && attrs.public_temp)) problems.push("TEMPORARY on the database")
   if (attrs.member_of.length > 0) problems.push(`member of ${attrs.member_of.join(", ")}`)
   if (attrs.create_schemas.length > 0) problems.push(`CREATE on schema ${attrs.create_schemas.join(", ")}`)
   if (viewsSchema !== DEFAULT_VIEWS_SCHEMA && !attrs.views_schema_usage) {
     problems.push(`cannot use schema ${viewsSchema}`)
   }
-  if (attrs.usage_schemas.length > 0) problems.push(`USAGE on schema ${attrs.usage_schemas.join(", ")}`)
+  const sharedPublic = standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA && attrs.standard_public_schema
+  const extra = attrs.usage_schemas.filter(name => !(sharedPublic && name === "public"))
+  if (extra.length > 0) problems.push(`USAGE on schema ${extra.join(", ")}`)
   const viewsPrefix = `${viewsSchema}.`
-  const unexpectedReadableRelations = attrs.read_relations.filter(
-    (relation) =>
-      !relation.startsWith(viewsPrefix) ||
+  const unexpectedReadableRelations = attrs.read_relations.filter((relation) => {
+    if (sharedPublic && (relation === "public.pg_stat_statements:v" || relation === "public.pg_stat_statements_info:v")) {
+      return false
+    }
+    // Ponder recreates these alongside event views. Both still undergo the projection checks.
+    if (standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA &&
+        (relation === `${viewsPrefix}_ponder_meta:v` || relation === `${viewsPrefix}_ponder_checkpoint:v`)) {
+      return false
+    }
+    return !relation.startsWith(viewsPrefix) ||
       !relation.endsWith(":v") ||
-      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2)),
-  )
+      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2))
+  })
   if (unexpectedReadableRelations.length > 0) problems.push(`can read relations ${unexpectedReadableRelations.join(", ")}`)
   if (attrs.invalid_views.length > 0) {
     problems.push(`untrusted ${viewsSchema} views ${attrs.invalid_views.join(", ")}`)
@@ -349,6 +403,11 @@ export class PonderClient {
       max: POOL_SIZE,
       connectionTimeoutMillis: 2_000,
       statement_timeout: 30_000,
+      ...(network.queryDatabaseMode === "shared-standby" && {
+        options: "-c default_transaction_read_only=on -c search_path=pg_catalog",
+        lock_timeout: 5_000,
+        idle_in_transaction_session_timeout: 30_000,
+      }),
     })
     // pg-pool handles idle client errors; checked-out clients emit on their own.
     const checkedOutError = (error: Error) => logBackendError("postgres", "connection", error, network.name)
@@ -357,12 +416,20 @@ export class PonderClient {
     this.queryPool.on("error", error => logBackendError("postgres", "idle_connection", error, network.name))
   }
 
+  private async inspectRole(db: pg.Pool | pg.PoolClient) {
+    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
+    const attrs = rows[0]
+    if (!attrs) throw new Error("The query role is missing from pg_roles.")
+    const problems = this.network.queryIndexerOwner && !attrs.owner_exists
+      ? ["the role configured in FOC_DB_INDEXER_OWNER does not exist"]
+      : queryRoleProblems(attrs, this.viewsSchema, this.network.queryDatabaseMode)
+    return { attrs, problems }
+  }
+
   /** The connected query role and anything that makes it unsafe for serving caller SQL. */
   async checkQueryRole(): Promise<{ role: string; problems: string[] }> {
-    const { rows } = await this.queryPool.query(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
-    const attrs = rows[0] as QueryRoleAttributes | undefined
-    if (!attrs) throw new Error("The query role is missing from pg_roles.")
-    return { role: attrs.role, problems: queryRoleProblems(attrs, this.viewsSchema) }
+    const { attrs, problems } = await this.inspectRole(this.queryPool)
+    return { role: attrs.role, problems }
   }
 
   /** @deprecated Use validateSql from sql-validator.ts directly */
@@ -403,9 +470,17 @@ export class PonderClient {
     // pg enqueues synchronously in connect(); admit at most one waiting wave per network.
     if (this.queryPool.waitingCount >= POOL_SIZE) throw new ServiceUnavailableError("Database busy. Retry later.")
     const queued = this.queryPool.idleCount === 0 && this.queryPool.totalCount >= POOL_SIZE
+    let client: pg.PoolClient | undefined
     try {
-      return await this.queryPool.connect()
+      client = await this.queryPool.connect()
+      // Promotion can leave an existing session connected to the new primary.
+      if (this.network.queryDatabaseMode === "shared-standby") {
+        const result = await client.query("SELECT pg_catalog.pg_is_in_recovery() AS standby")
+        if (result.rows[0]?.standby !== true) throw new Error("Expected a hot standby")
+      }
+      return client
     } catch (cause) {
+      client?.release(true)
       throw new ServiceUnavailableError(queued ? "Database busy. Retry later." : "Database unavailable. Retry later.", { cause })
     }
   }
@@ -501,23 +576,35 @@ export class PonderClient {
     }
   }
 
+  /** Recheck startup policy and view coverage in the same catalog snapshot after publication. */
+  async isReady(): Promise<boolean> {
+    const client = await this.acquire()
+    try {
+      const { attrs, problems } = await this.inspectRole(client)
+      if (problems.length || !attrs.views_schema_usage) return false
+      const granted = new Set(attrs.selectable_views)
+      return Object.keys(TABLES).every(name => granted.has(name))
+    } finally {
+      client.release()
+    }
+  }
+
   async listTables(): Promise<TableInfo[]> {
     // Resolve views to their backing tables for the planner's row estimate (MAX across a join).
     const result = await this.queryRaw(`
       SELECT rel.relname AS name,
-        rel.relkind AS kind,
-        CASE WHEN rel.relkind = 'r' THEN GREATEST(rel.reltuples, 0)::bigint
-             ELSE COALESCE((
-               SELECT MAX(GREATEST(t.reltuples, 0))::bigint
-               FROM pg_rewrite rw
-               JOIN pg_depend d ON d.objid = rw.oid
-                 AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
-               JOIN pg_class t ON t.oid = d.refobjid AND t.relkind = 'r'
-               WHERE rw.ev_class = rel.oid
-             ), 0) END AS row_estimate
+        COALESCE((
+          SELECT MAX(GREATEST(t.reltuples, 0))::bigint
+          FROM pg_rewrite rw
+          JOIN pg_depend d ON d.objid = rw.oid AND d.classid = 'pg_rewrite'::regclass
+            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
+          JOIN pg_class t ON t.oid = d.refobjid AND t.relkind IN ('r', 'p')
+          WHERE rw.ev_class = rel.oid
+        ), 0) AS row_estimate
       FROM pg_class rel
       JOIN pg_namespace n ON n.oid = rel.relnamespace AND n.nspname = $1
-      WHERE rel.relkind IN ('r', 'v')
+      WHERE rel.relkind = 'v'
+        AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(rel.oid, 'SELECT')
       ORDER BY rel.relname
     `, [this.viewsSchema])
 
@@ -526,10 +613,8 @@ export class PonderClient {
       const name = row.name as string
       if (!Object.hasOwn(TABLES, name)) continue
 
-      const rowCount = Number((row as Record<string, unknown>).row_estimate ?? 0)
-      const isView = (row.kind as string) === "v"
-      const desc = TABLES[name]?.description ?? (isView ? "(view)" : "")
-      tables.push({ name, rowCount, description: desc })
+      const rowCount = Number(row.row_estimate ?? 0)
+      tables.push({ name, rowCount, description: TABLES[name]!.description })
     }
 
     return tables

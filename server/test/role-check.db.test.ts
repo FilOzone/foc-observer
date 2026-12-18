@@ -6,9 +6,10 @@
  */
 
 import pg from "pg"
-import { afterAll, beforeAll, describe, expect, test } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest"
 import { getNetworkConfig } from "../src/networks.js"
-import { PonderClient, PONDER_OWNER_ROLE, QUERY_ROLE } from "../src/ponder-client.js"
+import { PonderClient, PONDER_OWNER_ROLE, QUERY_ROLE, QUERY_ROLE_SQL, type QueryRoleAttributes } from "../src/ponder-client.js"
+import { TABLES } from "../src/schema-defs.js"
 import { initParser } from "../src/sql-validator.js"
 import { assertDisposable } from "./disposable-postgres.js"
 
@@ -160,6 +161,39 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
     await admin?.end()
   })
 
+  describe("shared public schema catalog checks", () => {
+    beforeEach(async () => {
+      await assertDisposable(admin)
+      await admin.query("BEGIN")
+    })
+
+    afterEach(async () => {
+      await admin.query("ROLLBACK")
+    })
+
+    async function isStandardPublicSchema() {
+      const { rows } = await admin.query<QueryRoleAttributes>(QUERY_ROLE_SQL, ["observer", null, "^data_v[0-9]+$"])
+      return rows[0]!.standard_public_schema
+    }
+
+    test("recognizes pg_stat_statements extension members but rejects unrelated objects", async () => {
+      await admin.query("CREATE EXTENSION pg_stat_statements WITH SCHEMA public")
+      expect(await isStandardPublicSchema()).toBe(true)
+      await admin.query("CREATE VIEW public.application_view AS SELECT 1 AS id")
+      expect(await isStandardPublicSchema()).toBe(false)
+    })
+
+    test("default grants for another role do not populate an empty public schema", async () => {
+      await admin.query(`
+        CREATE ROLE zz_publisher NOLOGIN;
+        ALTER DEFAULT PRIVILEGES FOR ROLE zz_publisher IN SCHEMA public GRANT SELECT ON TABLES TO pg_monitor;
+      `)
+      expect(await isStandardPublicSchema()).toBe(true)
+      await admin.query("CREATE TABLE public.application_data (id int)")
+      expect(await isStandardPublicSchema()).toBe(false)
+    })
+  })
+
   describe("RoleFixture refuses databases it didn't prepare", () => {
     test("a database holding a deployment's schema, which teardown leaves intact", async () => {
       await admin.query("CREATE DATABASE zz_role_check_refusal")
@@ -286,6 +320,71 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "updated" }])
     })
 
+    test("stays unready before the first publication", async () => {
+      const empty = new PonderClient({ ...client.network, queryViewsSchema: "no_views_yet" })
+      try {
+        await expect(empty.isReady()).resolves.toBe(false)
+      } finally {
+        await empty.close()
+      }
+    })
+
+    test("requires the whole release manifest after publication, ignoring internal views", async () => {
+      const names = Object.keys(TABLES).filter(name => name !== "fp_deposit").map(pg.escapeIdentifier)
+      const publish = names.map(name => `
+        CREATE TABLE observer_tables_v2.${name} (id text);
+        CREATE VIEW "foc-observer".${name} AS SELECT * FROM observer_tables_v2.${name};
+        GRANT SELECT ON "foc-observer".${name} TO ${QUERY_ROLE};
+      `).join("\n")
+      await admin.query(`
+        BEGIN;
+        SET LOCAL ROLE indexer;
+        CREATE VIEW "foc-observer"._ponder_meta AS SELECT 1 AS id;
+        ${publish}
+        COMMIT;
+      `)
+      try {
+        expect(await client.isReady()).toBe(true)
+        expect((await client.listTables()).length).toBe(Object.keys(TABLES).length)
+        await admin.query(`GRANT SELECT ON "foc-observer"._ponder_meta TO ${QUERY_ROLE}`)
+        expect((await client.checkQueryRole()).problems).toContain("untrusted foc-observer views _ponder_meta")
+        expect(await client.isReady()).toBe(false)
+        await admin.query(`REVOKE SELECT ON "foc-observer"._ponder_meta FROM ${QUERY_ROLE}`)
+        await admin.query('DROP VIEW "foc-observer".fp_deposit')
+        expect(await client.isReady()).toBe(false)
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit;
+          COMMIT;
+        `)
+        expect(await client.isReady()).toBe(false)
+        expect((await client.listTables()).some(t => t.name === "fp_deposit")).toBe(false)
+        await admin.query(`GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
+        expect(await client.isReady()).toBe(true)
+      } finally {
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          DROP VIEW "foc-observer"._ponder_meta;
+          ${names.map(name => `DROP TABLE observer_tables_v2.${name} CASCADE;`).join("\n")}
+          CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
+          GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE};
+          COMMIT;
+        `)
+      }
+    })
+
+    test("a read-only transaction on the writer is not a hot standby", async () => {
+      const other = new PonderClient({ ...client.network, queryDatabaseMode: "shared-standby" })
+      try {
+        expect((await other.checkQueryRole()).problems).toContain("FOC_DB_MODE requires a PostgreSQL hot standby")
+        await expect(other.queryInternal("SELECT id FROM fp_deposit")).rejects.toThrow(/unavailable/)
+      } finally {
+        await other.close()
+      }
+    })
+
     test("rejects read access to Ozone", async () => {
       await admin.query(`GRANT USAGE ON SCHEMA ozone TO ${QUERY_ROLE}; GRANT SELECT ON ozone.fp_deposit TO ${QUERY_ROLE}`)
       try {
@@ -312,6 +411,20 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       try {
         expect((await other.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
       } finally {
+        await other.close()
+      }
+    })
+
+    test("checks an explicit owner before any views are readable", async () => {
+      const other = new PonderClient({ ...client.network, queryIndexerOwner: "not_a_publisher" })
+      await admin.query(`REVOKE SELECT ON "foc-observer".fp_deposit FROM ${QUERY_ROLE}`)
+      try {
+        expect((await other.checkQueryRole()).problems).toEqual([
+          "the role configured in FOC_DB_INDEXER_OWNER does not exist",
+        ])
+        expect((await client.checkQueryRole()).problems).toEqual([])
+      } finally {
+        await admin.query(`GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
         await other.close()
       }
     })

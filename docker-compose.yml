@@ -138,6 +138,7 @@ services:
     environment:
       FOC_SERVER_PORT: ${FOC_SERVER_PORT:?}
       FOC_ENABLED_NETWORKS: ${FOC_ENABLED_NETWORKS-calibnet,mainnet}
+      FOC_LOG_SQL_TEXT: "${FOC_LOG_SQL_TEXT-true}"
       FOC_API_URL: ${FOC_API_URL:?}
       PGPASSWORD: ${FOC_QUERY_DATABASE_PASSWORD:?}
       FOC_CALIBNET_QUERY_DATABASE_URL: postgres://foc_observer_query@postgres-calibnet:5432/ponder
