@@ -4,6 +4,8 @@
  * No live services needed, uses mock backends.
  */
 
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { describe, expect, test, beforeAll } from "vitest"
 import { createMcpServer } from "../src/mcp-handler.js"
 import { BetterStackClient } from "../src/betterstack-client.js"
@@ -72,13 +74,25 @@ describe("MCP expected tools", () => {
     "get_dealbot_providers",
     "get_dealbot_provider_detail",
     "get_dealbot_daily",
-    "get_dealbot_failures",
     "get_proving_health",
     "get_proving_dataset",
+    "get_proving_health_goldsky",
+    "get_proving_dataset_goldsky",
   ]
 
-  test("expected tool count is 20", () => {
-    expect(expectedTools.length).toBe(20)
+  test("discovery lists the supported tools", async () => {
+    const client = new Client({ name: "discovery-test", version: "1" })
+    const server = createMcpServer(mockPonderClients(), mockContractReaders(), new BetterStackClient("test", "test"))
+    const [local, remote] = InMemoryTransport.createLinkedPair()
+    try {
+      await server.connect(remote)
+      await client.connect(local)
+      const { tools } = await client.listTools()
+      expect(tools.map(tool => tool.name).sort()).toEqual([...expectedTools].sort())
+    } finally {
+      await client.close()
+      await server.close()
+    }
   })
 
   test("no duplicate tool names", () => {

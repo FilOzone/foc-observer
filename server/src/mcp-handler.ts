@@ -288,17 +288,6 @@ export function createMcpServer(
     return toolResult(await dealbot.getDailyMetrics(network, days))
   }))
 
-  server.registerTool("get_dealbot_failures", {
-    description: "Why are Filecoin storage deals or IPFS retrieval probes failing? Get common DealBot errors and affected providers from its own failure database.",
-    inputSchema: { i_have_read_the_system_context: affirmation, network: networkEnum },
-  }, logged("get_dealbot_failures", async ({ network }) => {
-    const [deals, retrievals] = await Promise.all([
-      dealbot.getFailedDealsSummary(network),
-      dealbot.getFailedRetrievalsSummary(network),
-    ])
-    return toolResult({ network, dealFailures: deals, retrievalFailures: retrievals })
-  }))
-
   // -- Proving health tools (local, from indexed events) --
 
   const provingClients = new Map<NetworkName, ProvingClient>()

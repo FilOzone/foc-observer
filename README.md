@@ -94,14 +94,14 @@ curl https://your-server.example.com/metrics/providers/mainnet?hours=72
 
 ## MCP Tools
 
-22 tools across 6 data sources:
+21 tools across 6 data sources:
 
 | Category | Tools | Source |
 |----------|-------|--------|
 | Knowledge | `get_system_context` | Embedded protocol docs |
 | Events | `query_sql`, `list_tables`, `describe_table`, `get_status` | Ponder-indexed Postgres |
 | Contract State | `get_providers`, `get_provider`, `get_dataset`, `get_dataset_proving`, `get_rail`, `get_pricing`, `get_account`, `get_auction` | Lotus RPC (eth_call) |
-| Quality Metrics | `get_dealbot_stats`, `get_dealbot_providers`, `get_dealbot_provider_detail`, `get_dealbot_daily`, `get_dealbot_failures` | BetterStack / DealBot API |
+| Quality Metrics | `get_dealbot_stats`, `get_dealbot_providers`, `get_dealbot_provider_detail`, `get_dealbot_daily` | BetterStack / DealBot API |
 | Proving Health | `get_proving_health`, `get_proving_dataset` | Indexed PDPVerifier events |
 | Proving cross-check | `get_proving_health_goldsky`, `get_proving_dataset_goldsky` | PDP Explorer subgraph (Goldsky) |
 

@@ -416,18 +416,5 @@ export function createRoutes(backends: Backends): Hono {
     }
   })
 
-  app.get("/dealbot/failures/:network", async (c) => {
-    const network = getConfiguredNetwork(c.req.param("network"))
-    try {
-      const [deals, retrievals] = await Promise.all([
-        dealbot.getFailedDealsSummary(network),
-        dealbot.getFailedRetrievalsSummary(network),
-      ])
-      return c.json({ network, dealFailures: deals, retrievalFailures: retrievals })
-    } catch (err) {
-      return errorResponse(c, err, network)
-    }
-  })
-
   return app
 }

@@ -19,6 +19,18 @@ function fixture() {
 }
 
 describe("public request boundaries", () => {
+  test("the unsupported failure summary route makes no upstream request", async () => {
+    const { app } = fixture()
+    const fetchSpy = vi.fn()
+    vi.stubGlobal("fetch", fetchSpy)
+    try {
+      expect((await app.request("/dealbot/failures/mainnet")).status).toBe(404)
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   test("readiness requires every enabled database and keeps failures private", async () => {
     const { app, ponderClients } = fixture()
     const ready = { isReady: async () => true } as unknown as PonderClient
