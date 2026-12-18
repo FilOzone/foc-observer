@@ -111,10 +111,13 @@ export function logSql(
     ts: new Date().toISOString(),
     via,
     network,
-    ...(includeText ? { sql: sql.length > 2_000 ? `${sql.slice(0, 2_000)}...` : sql } : {}),
     durationMs,
-    tables: extractTables(sql.slice(0, 2_000)),
     ...opts,
+  }
+  if (includeText) {
+    const excerpt = sql.slice(0, 2_000)
+    entry.sql = sql.length > excerpt.length ? `${excerpt}...` : excerpt
+    entry.tables = extractTables(excerpt)
   }
   if (durationMs >= SLOW_QUERY_MS) entry.slow = true
   emit(entry)

@@ -21,7 +21,7 @@ afterEach(() => {
 describe("structured logging", () => {
   test("logs bounded nested database failure metadata without diagnostics or SQL", () => {
     captureLogs()
-    const sql = "SELECT * FROM fp_deposit WHERE note = 'https://secret.invalid/token'"
+    const sql = "SELECT * FROM fp_deposit WHERE note = 'FROM private_marker https://secret.invalid/token'"
     const error = new Error("postgres://user:password@database/private failure", {
       cause: { code: "42501", message: "permission denied for private_table" },
     })
@@ -33,6 +33,7 @@ describe("structured logging", () => {
     const output = writes.join("")
     expect(output).not.toContain(sql)
     expect(output).not.toContain("secret.invalid")
+    expect(output).not.toContain("private_marker")
     expect(output).not.toContain("password")
     expect(output).not.toContain("private_table")
     expect(output).toContain('"category":"database"')
@@ -42,23 +43,26 @@ describe("structured logging", () => {
   test("retains a capped SQL excerpt for successful queries", () => {
     vi.stubEnv("FOC_LOG_SQL_TEXT", undefined)
     captureLogs()
-    const sql = `SELECT '${"x".repeat(2_100)}'`
+    const sql = `SELECT * FROM fp_deposit WHERE id = '${"x".repeat(2_100)}'`
 
     logSql("rest", "mainnet", sql, 12, { rowCount: 1 })
 
     const output = writes.join("")
     expect(output).toContain('"sql":"SELECT')
+    expect(JSON.parse(writes[0]).tables).toEqual(["fp_deposit"])
     expect(output).toContain("...")
     expect(output).not.toContain("x".repeat(2_001))
   })
 
-  test("can omit SQL text while keeping the result metrics", () => {
+  test("does not extract table names from redacted SQL, including literals and comments", () => {
     vi.stubEnv("FOC_LOG_SQL_TEXT", "false")
     captureLogs()
-    logSql("mcp", "mainnet", "SELECT * FROM fp_rail_created WHERE payer = 'example'", 12, { rowCount: 1 })
+    logSql("mcp", "mainnet", "SELECT 'FROM private_marker' FROM fp_rail_created /* JOIN private_comment */", 12, { rowCount: 1 })
     const entry = JSON.parse(writes[0])
     expect(entry).not.toHaveProperty("sql")
-    expect(entry).toMatchObject({ tables: ["fp_rail_created"], rowCount: 1, durationMs: 12 })
+    expect(entry).not.toHaveProperty("tables")
+    expect(writes[0]).not.toContain("private_")
+    expect(entry).toMatchObject({ rowCount: 1, durationMs: 12 })
   })
 
   test("logs a bounded cause carried by a public availability error", () => {

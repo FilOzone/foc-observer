@@ -95,7 +95,7 @@ Follow the [single-network reindex runbook](REINDEX.md) for preflight, checkpoin
 
 ## Logging
 
-`logger.ts` writes JSON lines to stdout. Compose rotates the server logs. `mcp` records tool, duration and result size. Successful `sql` entries include up to 2,000 query characters (unless `FOC_LOG_SQL_TEXT=false`) and UTF-8 sizes for the compact SQL result (`resultBytes`) and its largest row (`maxRowBytes`). Limit failures record `limitHit`; failed queries omit SQL text. `rest` records method, route pattern and status. `backend` records sanitized diagnostics. Under backpressure the logger drops entries rather than buffering them.
+`logger.ts` writes JSON lines to stdout. Compose rotates the server logs. `mcp` records tool, duration and result size. Successful `sql` entries include up to 2,000 query characters and extracted table names (unless `FOC_LOG_SQL_TEXT=false`) and UTF-8 sizes for the compact SQL result (`resultBytes`) and its largest row (`maxRowBytes`). Limit failures record `limitHit`; failed queries omit SQL text and table names. `rest` records method, route pattern and status. `backend` records sanitized diagnostics. Under backpressure the logger drops entries rather than buffering them.
 
 ## Change hygiene
 
