@@ -86,6 +86,8 @@ export interface QueryRoleAttributes {
   usage_schemas: string[]
   /** Relations the role can read, including their relation kind and column-level grants. */
   read_relations: string[]
+  /** Published views with full table-level SELECT, excluding partial column grants. */
+  selectable_views: string[]
   /** Readable views that the indexer did not publish as direct projections. */
   invalid_views: string[]
   /** Schemas holding a relation the role owns or can write to, at table or column level. */
@@ -160,6 +162,9 @@ export const QUERY_ROLE_SQL = `
         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT')))
       ORDER BY 1
     ) AS read_relations,
+    ARRAY(
+      SELECT relname::text FROM readable_views WHERE has_table_privilege(oid, 'SELECT')
+    ) AS selectable_views,
     ARRAY(
       SELECT readable_view.relname::text
       FROM readable_views readable_view
@@ -249,6 +254,11 @@ export function queryRoleProblems(
   const viewsPrefix = `${viewsSchema}.`
   const unexpectedReadableRelations = attrs.read_relations.filter((relation) => {
     if (sharedPublic && (relation === "public.pg_stat_statements:v" || relation === "public.pg_stat_statements_info:v")) {
+      return false
+    }
+    // Ponder recreates these alongside event views. Both still undergo the projection checks.
+    if (standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA &&
+        (relation === `${viewsPrefix}_ponder_meta:v` || relation === `${viewsPrefix}_ponder_checkpoint:v`)) {
       return false
     }
     return !relation.startsWith(viewsPrefix) ||
@@ -406,15 +416,20 @@ export class PonderClient {
     this.queryPool.on("error", error => logBackendError("postgres", "idle_connection", error, network.name))
   }
 
+  private async inspectRole(db: pg.Pool | pg.PoolClient) {
+    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
+    const attrs = rows[0]
+    if (!attrs) throw new Error("The query role is missing from pg_roles.")
+    const problems = this.network.queryIndexerOwner && !attrs.owner_exists
+      ? ["the role configured in FOC_DB_INDEXER_OWNER does not exist"]
+      : queryRoleProblems(attrs, this.viewsSchema, this.network.queryDatabaseMode)
+    return { attrs, problems }
+  }
+
   /** The connected query role and anything that makes it unsafe for serving caller SQL. */
   async checkQueryRole(): Promise<{ role: string; problems: string[] }> {
-    const { rows } = await this.queryPool.query(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
-    const attrs = rows[0] as QueryRoleAttributes | undefined
-    if (!attrs) throw new Error("The query role is missing from pg_roles.")
-    if (this.network.queryIndexerOwner && !attrs.owner_exists) {
-      return { role: attrs.role, problems: ["the role configured in FOC_DB_INDEXER_OWNER does not exist"] }
-    }
-    return { role: attrs.role, problems: queryRoleProblems(attrs, this.viewsSchema, this.network.queryDatabaseMode) }
+    const { attrs, problems } = await this.inspectRole(this.queryPool)
+    return { role: attrs.role, problems }
   }
 
   /** @deprecated Use validateSql from sql-validator.ts directly */
@@ -470,7 +485,7 @@ export class PonderClient {
     }
   }
 
-  private async queryRaw(sql: string, params?: (string | string[])[]): Promise<pg.QueryResult> {
+  private async queryRaw(sql: string, params?: string[]): Promise<pg.QueryResult> {
     const client = await this.acquire()
     try {
       return await client.query(sql, params)
@@ -561,15 +576,17 @@ export class PonderClient {
     }
   }
 
-  /** Ponder publishes views in a transaction. A recreated view can lose its SELECT grant. */
+  /** Recheck startup policy and view coverage in the same catalog snapshot after publication. */
   async isReady(): Promise<boolean> {
-    const result = await this.queryRaw(`
-      SELECT count(*) = cardinality($2::name[])
-         AND bool_and(has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')) AS ready
-      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($2::name[])
-    `, [this.viewsSchema, Object.keys(TABLES)])
-    return result.rows[0]?.ready === true
+    const client = await this.acquire()
+    try {
+      const { attrs, problems } = await this.inspectRole(client)
+      if (problems.length || !attrs.views_schema_usage) return false
+      const granted = new Set(attrs.selectable_views)
+      return Object.keys(TABLES).every(name => granted.has(name))
+    } finally {
+      client.release()
+    }
   }
 
   async listTables(): Promise<TableInfo[]> {

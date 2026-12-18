@@ -361,6 +361,7 @@ describe("query role check", () => {
     create_schemas: [],
     usage_schemas: [],
     read_relations: [],
+    selectable_views: [],
     views_schema_usage: true,
     owner_exists: true,
     invalid_views: [],
@@ -400,6 +401,21 @@ describe("query role check", () => {
     expect(mockQuery).toHaveBeenCalledTimes(1)
     expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("pg_is_in_recovery"))
     expect(mockRelease).toHaveBeenCalledWith(true)
+  })
+
+  test("shared standbys accept only trusted Ponder metadata views in the deployment schema", () => {
+    const metadata = {
+      ...RESTRICTED,
+      in_recovery: true,
+      read_relations: ["observer._ponder_meta:v", "observer._ponder_checkpoint:v"],
+    }
+    const check = (attrs: QueryRoleAttributes) => queryRoleProblems(attrs, "observer", "shared-standby")
+    expect(check(metadata)).toEqual([])
+    expect(queryRoleProblems(metadata, "observer")).toHaveLength(1)
+    expect(check({ ...metadata, invalid_views: ["_ponder_meta"] })).toEqual(["untrusted observer views _ponder_meta"])
+    for (const relation of ["observer._ponder_meta:r", "observer._ponder_other:v", "ozone._ponder_checkpoint:v"]) {
+      expect(check({ ...metadata, read_relations: [relation] })).toEqual([`can read relations ${relation}`])
+    }
   })
 
   test("reports each privilege", () => {

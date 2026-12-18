@@ -346,6 +346,10 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       try {
         expect(await client.isReady()).toBe(true)
         expect((await client.listTables()).length).toBe(Object.keys(TABLES).length)
+        await admin.query(`GRANT SELECT ON "foc-observer"._ponder_meta TO ${QUERY_ROLE}`)
+        expect((await client.checkQueryRole()).problems).toContain("untrusted foc-observer views _ponder_meta")
+        expect(await client.isReady()).toBe(false)
+        await admin.query(`REVOKE SELECT ON "foc-observer"._ponder_meta FROM ${QUERY_ROLE}`)
         await admin.query('DROP VIEW "foc-observer".fp_deposit')
         expect(await client.isReady()).toBe(false)
         await admin.query(`

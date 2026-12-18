@@ -302,7 +302,7 @@ describe("SQL validation (libpg-query AST allow-list)", () => {
     expect(() => validateSql("SELECT * FROM pg_catalog.pg_class")).toThrow(/Schema-qualified table access/)
   })
 
-  test.each(["pg_stat_statements", "pg_stat_statements_info"])("keeps %s outside the event allow-list", (name) => {
+  test.each(["pg_stat_statements", "pg_stat_statements_info", "_ponder_meta", "_ponder_checkpoint"])("keeps %s outside the event allow-list", (name) => {
     expect(() => validateSql(`SELECT * FROM ${name}`)).toThrow(/not a known FOC event table/)
     expect(() => validateSql(`SELECT * FROM public.${name}`)).toThrow(/Schema-qualified table access/)
   })

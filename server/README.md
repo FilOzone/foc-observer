@@ -23,8 +23,8 @@ Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN
 ## Readiness
 
 `GET /ready` returns 200 when every enabled network has all the views in this
-server's event manifest and the query role can read them. Missing views,
-missing grants and database errors return 503. Use `GET /status` for per-network
+server's event manifest with full SELECT access and passes the startup role
+checks. Missing views, unexpected grants and database errors return 503. Use `GET /status` for per-network
 diagnostics. Check RPC calls and indexer freshness separately.
 
 ## Development
@@ -63,7 +63,7 @@ All via environment variables. See `../.env.example` for the full list. Key vari
 - `FOC_ENABLED_NETWORKS`: Comma-separated list of networks served. Defaults to `calibnet,mainnet`. Set `mainnet` or `calibnet` for a single-network deployment.
 - `FOC_LOG_SQL_TEXT`: Defaults to `true`. Set to `false` to omit SQL excerpts and extracted table names. Timing, row counts and result sizes are retained. Failed queries always omit excerpts and table names.
 - `FOC_API_URL`: Required HTTP(S) base URL included in MCP instructions. Supply a URL without credentials, a query string or a fragment. The server checks it before listening.
-- `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required for the corresponding enabled network. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, only listed public event views are readable, and the role has no memberships, application schema creation privileges or write access
+- `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required for the corresponding enabled network. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, readable relations match the configured policy, and the role has no memberships, application schema creation privileges or write access
 - `FOC_CALIBNET_RPC_URL` / `FOC_MAINNET_RPC_URL`: Lotus RPC endpoints
 - `BETTERSTACK_CH_USER` / `BETTERSTACK_CH_PASSWORD`: Optional, enables DealBot metrics
 
@@ -90,8 +90,17 @@ This mode accepts the default `PUBLIC` temporary-table privilege because hot
 standbys prohibit temporary tables. With a custom views schema it also accepts
 default `USAGE` on `public` when that schema is empty or contains only the
 superuser-owned `pg_stat_statements` extension and its members. Default
-privilege records do not count as schema objects. The database
-login can see the extension's two statistics views. Neither view is exposed
-through the SQL validator or table discovery. Memberships, write access,
-other readable relations and untrusted projections still fail startup.
-Keep the login scoped to the replica service and verify its server certificate.
+privilege records do not count as schema objects. The database login can
+see the extension's two statistics views. Neither view is exposed through
+the SQL validator or table discovery. Keep the login scoped to the replica
+service and verify its server certificate.
+
+For a dedicated custom views schema, the publisher can set default SELECT
+grants so Ponder can recreate views without manual reauthorization. The
+database login will also gain access to future tables and views created
+there by that publisher. Keep unrelated data outside the publication schema.
+
+In this mode the two Ponder views `_ponder_meta` and `_ponder_checkpoint` may
+be readable if they pass the same owner and direct-projection checks as event
+views. Neither is a valid MCP or REST SQL target. Other unexpected readable
+relations fail startup and readiness.
