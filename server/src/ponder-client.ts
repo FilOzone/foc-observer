@@ -70,6 +70,10 @@ export interface QueryRoleAttributes {
   rolbypassrls: boolean
   db_create: boolean
   db_temp: boolean
+  in_recovery: boolean
+  public_temp: boolean
+  /** PUBLIC usage with no objects except PostgreSQL's own statement statistics. */
+  standard_public_schema: boolean
   /** Roles this role is a direct member of, built-in or custom. */
   member_of: string[]
   /** Schemas where the role can create objects. */
@@ -99,6 +103,13 @@ const QUERY_ROLE_SQL = `
       ELSE (SELECT oid FROM pg_roles WHERE rolname = $2::name)
     END AS oid
   ),
+  -- Verify extension membership from the catalogs. Names alone are not proof of origin.
+  statement_stats AS (
+    SELECT e.oid FROM pg_extension e
+    JOIN pg_roles owner ON owner.oid = e.extowner AND owner.rolsuper
+    JOIN app_schemas n ON n.oid = e.extnamespace AND n.nspname = 'public'
+    WHERE e.extname = 'pg_stat_statements'
+  ),
   readable_views AS (
     SELECT c.oid, c.relname
     FROM pg_class c
@@ -111,6 +122,23 @@ const QUERY_ROLE_SQL = `
     (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
     has_database_privilege(current_database(), 'CREATE') AS db_create,
     has_database_privilege(current_database(), 'TEMPORARY') AS db_temp,
+    pg_catalog.pg_is_in_recovery() AS in_recovery,
+    has_database_privilege('public', current_database(), 'TEMPORARY') AS public_temp,
+    EXISTS (
+      SELECT FROM app_schemas n WHERE n.nspname = 'public'
+        AND has_schema_privilege('public', n.oid, 'USAGE')
+        AND NOT EXISTS (
+          SELECT FROM pg_depend d
+          WHERE d.refclassid = 'pg_namespace'::regclass AND d.refobjid = n.oid
+            AND NOT (d.classid = 'pg_extension'::regclass AND d.objid IN (SELECT oid FROM statement_stats))
+            AND NOT EXISTS (
+              SELECT FROM pg_depend member
+              WHERE member.classid = d.classid AND member.objid = d.objid
+                AND member.deptype = 'e' AND member.refclassid = 'pg_extension'::regclass
+                AND member.refobjid IN (SELECT oid FROM statement_stats)
+            )
+        )
+    ) AS standard_public_schema,
     ARRAY(
       SELECT g.rolname::text FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
       WHERE m.member = r.oid ORDER BY 1
@@ -188,7 +216,11 @@ const QUERY_ROLE_SQL = `
   WHERE r.rolname = current_user`
 
 /** What makes a role unsafe for serving caller SQL; empty for the provisioned query role. */
-export function queryRoleProblems(attrs: QueryRoleAttributes, viewsSchema = DEFAULT_VIEWS_SCHEMA): string[] {
+export function queryRoleProblems(
+  attrs: QueryRoleAttributes,
+  viewsSchema = DEFAULT_VIEWS_SCHEMA,
+  mode: NetworkConfig["queryDatabaseMode"] = "strict",
+): string[] {
   const problems: string[] = []
   // A login other than the query role means the server holds other credentials,
   // even when the session has switched to the query role.
@@ -200,20 +232,27 @@ export function queryRoleProblems(attrs: QueryRoleAttributes, viewsSchema = DEFA
   if (attrs.rolreplication) problems.push("REPLICATION")
   if (attrs.rolbypassrls) problems.push("BYPASSRLS")
   if (attrs.db_create) problems.push("CREATE on the database")
-  if (attrs.db_temp) problems.push("TEMPORARY on the database")
+  // A PostgreSQL hot standby prohibits temporary tables even with the default PUBLIC grant.
+  const standby = mode === "shared-standby" && attrs.in_recovery
+  if (mode === "shared-standby" && !standby) problems.push("FOC_DB_MODE requires a PostgreSQL hot standby")
+  if (attrs.db_temp && !(standby && attrs.public_temp)) problems.push("TEMPORARY on the database")
   if (attrs.member_of.length > 0) problems.push(`member of ${attrs.member_of.join(", ")}`)
   if (attrs.create_schemas.length > 0) problems.push(`CREATE on schema ${attrs.create_schemas.join(", ")}`)
   if (viewsSchema !== DEFAULT_VIEWS_SCHEMA && !attrs.views_schema_usage) {
     problems.push(`cannot use schema ${viewsSchema}`)
   }
-  if (attrs.usage_schemas.length > 0) problems.push(`USAGE on schema ${attrs.usage_schemas.join(", ")}`)
+  const sharedPublic = standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA && attrs.standard_public_schema
+  const extra = attrs.usage_schemas.filter(name => !(sharedPublic && name === "public"))
+  if (extra.length > 0) problems.push(`USAGE on schema ${extra.join(", ")}`)
   const viewsPrefix = `${viewsSchema}.`
-  const unexpectedReadableRelations = attrs.read_relations.filter(
-    (relation) =>
-      !relation.startsWith(viewsPrefix) ||
+  const unexpectedReadableRelations = attrs.read_relations.filter((relation) => {
+    if (sharedPublic && (relation === "public.pg_stat_statements:v" || relation === "public.pg_stat_statements_info:v")) {
+      return false
+    }
+    return !relation.startsWith(viewsPrefix) ||
       !relation.endsWith(":v") ||
-      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2)),
-  )
+      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2))
+  })
   if (unexpectedReadableRelations.length > 0) problems.push(`can read relations ${unexpectedReadableRelations.join(", ")}`)
   if (attrs.invalid_views.length > 0) {
     problems.push(`untrusted ${viewsSchema} views ${attrs.invalid_views.join(", ")}`)
@@ -352,6 +391,11 @@ export class PonderClient {
       max: POOL_SIZE,
       connectionTimeoutMillis: 2_000,
       statement_timeout: 30_000,
+      ...(network.queryDatabaseMode === "shared-standby" && {
+        options: "-c default_transaction_read_only=on -c search_path=pg_catalog",
+        lock_timeout: 5_000,
+        idle_in_transaction_session_timeout: 30_000,
+      }),
     })
     // pg-pool handles idle client errors; checked-out clients emit on their own.
     const checkedOutError = (error: Error) => logBackendError("postgres", "connection", error, network.name)
@@ -365,11 +409,10 @@ export class PonderClient {
     const { rows } = await this.queryPool.query(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
     const attrs = rows[0] as QueryRoleAttributes | undefined
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
-    const problems = queryRoleProblems(attrs, this.viewsSchema)
     if (this.network.queryIndexerOwner && !attrs.owner_exists) {
-      problems.unshift("the role configured in FOC_DB_INDEXER_OWNER does not exist")
+      return { role: attrs.role, problems: ["the role configured in FOC_DB_INDEXER_OWNER does not exist"] }
     }
-    return { role: attrs.role, problems }
+    return { role: attrs.role, problems: queryRoleProblems(attrs, this.viewsSchema, this.network.queryDatabaseMode) }
   }
 
   /** @deprecated Use validateSql from sql-validator.ts directly */
@@ -410,9 +453,17 @@ export class PonderClient {
     // pg enqueues synchronously in connect(); admit at most one waiting wave per network.
     if (this.queryPool.waitingCount >= POOL_SIZE) throw new ServiceUnavailableError("Database busy. Retry later.")
     const queued = this.queryPool.idleCount === 0 && this.queryPool.totalCount >= POOL_SIZE
+    let client: pg.PoolClient | undefined
     try {
-      return await this.queryPool.connect()
+      client = await this.queryPool.connect()
+      // Promotion can leave an existing session connected to the new primary.
+      if (this.network.queryDatabaseMode === "shared-standby") {
+        const result = await client.query("SELECT pg_catalog.pg_is_in_recovery() AS standby")
+        if (result.rows[0]?.standby !== true) throw new Error("Expected a hot standby")
+      }
+      return client
     } catch (cause) {
+      client?.release(true)
       throw new ServiceUnavailableError(queued ? "Database busy. Retry later." : "Database unavailable. Retry later.", { cause })
     }
   }
@@ -511,11 +562,11 @@ export class PonderClient {
   /** Ponder publishes views in a transaction. A recreated view can lose its SELECT grant. */
   async isReady(): Promise<boolean> {
     const result = await this.queryRaw(`
-      SELECT bool_and(has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')) AS ready
+      SELECT count(*) = cardinality($2::name[])
+         AND bool_and(has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')) AS ready
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($2::name[])
     `, [this.viewsSchema, Object.keys(TABLES)])
-    // bool_and returns NULL before the first publication.
     return result.rows[0]?.ready === true
   }
 

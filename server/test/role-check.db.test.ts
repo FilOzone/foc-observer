@@ -9,6 +9,7 @@ import pg from "pg"
 import { afterAll, beforeAll, describe, expect, test } from "vitest"
 import { getNetworkConfig } from "../src/networks.js"
 import { PonderClient, PONDER_OWNER_ROLE, QUERY_ROLE } from "../src/ponder-client.js"
+import { TABLES } from "../src/schema-defs.js"
 import { initParser } from "../src/sql-validator.js"
 import { assertDisposable } from "./disposable-postgres.js"
 
@@ -295,26 +296,55 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       }
     })
 
-    test("tracks grants across a Ponder drop and recreate without counting internal views", async () => {
+    test("requires the whole release manifest after publication, ignoring internal views", async () => {
+      const names = Object.keys(TABLES).filter(name => name !== "fp_deposit").map(pg.escapeIdentifier)
+      const publish = names.map(name => `
+        CREATE TABLE observer_tables_v2.${name} (id text);
+        CREATE VIEW "foc-observer".${name} AS SELECT * FROM observer_tables_v2.${name};
+        GRANT SELECT ON "foc-observer".${name} TO ${QUERY_ROLE};
+      `).join("\n")
       await admin.query(`
         BEGIN;
         SET LOCAL ROLE indexer;
         CREATE VIEW "foc-observer"._ponder_meta AS SELECT 1 AS id;
-        DROP VIEW "foc-observer".fp_deposit;
-        CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit;
+        ${publish}
         COMMIT;
       `)
       try {
+        expect(await client.isReady()).toBe(true)
+        expect((await client.listTables()).length).toBe(Object.keys(TABLES).length)
+        await admin.query('DROP VIEW "foc-observer".fp_deposit')
         expect(await client.isReady()).toBe(false)
-        expect(await client.listTables()).toEqual([])
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit;
+          COMMIT;
+        `)
+        expect(await client.isReady()).toBe(false)
+        expect((await client.listTables()).some(t => t.name === "fp_deposit")).toBe(false)
         await admin.query(`GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
         expect(await client.isReady()).toBe(true)
-        expect((await client.listTables()).map(({ name }) => name)).toEqual(["fp_deposit"])
-        await admin.query('CREATE VIEW "foc-observer".fp_rail_created AS SELECT 1 AS id')
-        expect(await client.isReady()).toBe(false)
       } finally {
-        await admin.query(`DROP VIEW IF EXISTS "foc-observer"._ponder_meta, "foc-observer".fp_rail_created;
-          GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE}`)
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          DROP VIEW "foc-observer"._ponder_meta;
+          ${names.map(name => `DROP TABLE observer_tables_v2.${name} CASCADE;`).join("\n")}
+          CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
+          GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE};
+          COMMIT;
+        `)
+      }
+    })
+
+    test("a read-only transaction on the writer is not a hot standby", async () => {
+      const other = new PonderClient({ ...client.network, queryDatabaseMode: "shared-standby" })
+      try {
+        expect((await other.checkQueryRole()).problems).toContain("FOC_DB_MODE requires a PostgreSQL hot standby")
+        await expect(other.queryInternal("SELECT id FROM fp_deposit")).rejects.toThrow(/unavailable/)
+      } finally {
+        await other.close()
       }
     })
 

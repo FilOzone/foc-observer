@@ -22,11 +22,10 @@ Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN
 
 ## Readiness
 
-`GET /ready` returns 200 when each enabled database has at least one known event
-view and the query role can read every published view on the allow-list. It
-returns 503 during initial backfill, on a database error, or when a view loses
-its grant. Check RPC calls and indexer freshness separately. Use `GET /status`
-for per-network diagnostics.
+`GET /ready` returns 200 when every enabled network has all the views in this
+server's event manifest and the query role can read them. Missing views,
+missing grants and database errors return 503. Use `GET /status` for per-network
+diagnostics. Check RPC calls and indexer freshness separately.
 
 ## Development
 
@@ -62,6 +61,7 @@ All via environment variables. See `../.env.example` for the full list. Key vari
 
 - `FOC_SERVER_PORT`: HTTP port
 - `FOC_ENABLED_NETWORKS`: Comma-separated list of networks served. Defaults to `calibnet,mainnet`. Set `mainnet` or `calibnet` for a single-network deployment.
+- `FOC_LOG_SQL_TEXT`: Set to `false` to omit successful SQL excerpts from application logs. Query timing, table names and result metrics are retained.
 - `FOC_API_URL`: Required HTTP(S) base URL included in MCP instructions. Supply a URL without credentials, a query string or a fragment. The server checks it before listening.
 - `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required for the corresponding enabled network. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, only listed public event views are readable, and the role has no memberships, application schema creation privileges or write access
 - `FOC_CALIBNET_RPC_URL` / `FOC_MAINNET_RPC_URL`: Lotus RPC endpoints
@@ -78,3 +78,19 @@ Set these on the server process when connecting to an externally provisioned vie
 For FilOzone, set `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_SOURCE_SCHEMA_PATTERN=^foc-observer-[a-z0-9]{1,10}$`. If the views schema has a different owner from the indexer's objects, set `FOC_DB_INDEXER_OWNER=indexer` as well.
 
 Provision `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the allowed views before starting the server. The startup check uses the role's effective privileges, including privileges inherited from PostgreSQL's `PUBLIC` role.
+
+### Shared PostgreSQL hot standbys
+
+`FOC_DB_MODE` defaults to `strict`. Select `shared-standby` only for physical
+read replicas. Startup and every pool checkout require PostgreSQL to be in
+recovery. A promoted connection is discarded. A primary with read-only
+transactions does not qualify.
+
+This mode accepts the default `PUBLIC` temporary-table privilege because hot
+standbys prohibit temporary tables. With a custom views schema it also accepts
+default `USAGE` on `public` when that schema is empty or contains only the
+superuser-owned `pg_stat_statements` extension and its members. The database
+login can see the extension's two statistics views. Neither view is exposed
+through the SQL validator or table discovery. Memberships, write access,
+other readable relations and untrusted projections still fail startup.
+Keep the login scoped to the replica service and verify its server certificate.

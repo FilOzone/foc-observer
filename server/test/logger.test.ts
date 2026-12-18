@@ -14,6 +14,7 @@ function captureLogs() {
 
 afterEach(() => {
   writes.length = 0
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
@@ -39,6 +40,7 @@ describe("structured logging", () => {
   })
 
   test("retains a capped SQL excerpt for successful queries", () => {
+    vi.stubEnv("FOC_LOG_SQL_TEXT", undefined)
     captureLogs()
     const sql = `SELECT '${"x".repeat(2_100)}'`
 
@@ -48,6 +50,15 @@ describe("structured logging", () => {
     expect(output).toContain('"sql":"SELECT')
     expect(output).toContain("...")
     expect(output).not.toContain("x".repeat(2_001))
+  })
+
+  test("can omit SQL text while keeping the result metrics", () => {
+    vi.stubEnv("FOC_LOG_SQL_TEXT", "false")
+    captureLogs()
+    logSql("mcp", "mainnet", "SELECT * FROM fp_rail_created WHERE payer = 'example'", 12, { rowCount: 1 })
+    const entry = JSON.parse(writes[0])
+    expect(entry).not.toHaveProperty("sql")
+    expect(entry).toMatchObject({ tables: ["fp_rail_created"], rowCount: 1, durationMs: 12 })
   })
 
   test("logs a bounded cause carried by a public availability error", () => {

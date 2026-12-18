@@ -105,13 +105,13 @@ export function logSql(
   durationMs: number,
   opts?: SqlSizeMetrics & { rowCount?: number; error?: "input" | "backend" },
 ): void {
-  const failed = opts?.error !== undefined
+  const includeText = !opts?.error && (process.env.FOC_LOG_SQL_TEXT ?? "true") === "true"
   const entry: SqlLogEntry = {
     type: "sql",
     ts: new Date().toISOString(),
     via,
     network,
-    ...(failed ? {} : { sql: sql.length > 2_000 ? `${sql.slice(0, 2_000)}...` : sql }),
+    ...(includeText ? { sql: sql.length > 2_000 ? `${sql.slice(0, 2_000)}...` : sql } : {}),
     durationMs,
     tables: extractTables(sql.slice(0, 2_000)),
     ...opts,

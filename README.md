@@ -128,7 +128,7 @@ A deployment serves an unauthenticated public API: anyone who can reach it can r
 - **A reverse proxy as the only way in,** terminating TLS and rate-limiting; the server does neither. Compose binds the server to `127.0.0.1` unless `FOC_SERVER_BIND` says otherwise. For a remote proxy, set `FOC_SERVER_BIND` to an interface address and restrict the port, by firewall or port forward, to the proxy's address. For a proxy container on the Compose network, drop the `ports` mapping.
 - **Restricted Lotus access.** Remote RPC needs nothing extra. For loopback-only Lotus, enable the `lotus` profile with `LOTUS_PROXY_BIND` set to the Docker bridge gateway, firewall ports 11234 and 11235, and use a read-only Lotus gateway.
 
-**Logs.** JSON request logs go to stdout; Compose rotates them at 50 MB, keeping three files. Successful SQL requests log the first 2,000 characters of the query, so restrict log access. Other entries carry bounded metadata, without tool arguments, backend diagnostics, connection URLs or response bodies. Callers get a fixed message for unknown backend errors.
+**Logs.** JSON request logs go to stdout; Compose rotates them at 50 MB, keeping three files. By default, successful SQL requests log the first 2,000 characters of the query. Restrict log access or set `FOC_LOG_SQL_TEXT=false` on the server. Other entries carry bounded metadata, without tool arguments, backend diagnostics, connection URLs or response bodies. Callers get a fixed message for unknown backend errors.
 
 ### Checking a deployment
 
@@ -209,7 +209,7 @@ All configuration is via `.env`; `.env.example` is the template.
 | `CALIBNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 | `MAINNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 
-Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and/or `FOC_MAINNET_QUERY_DATABASE_URL` for the networks served by `FOC_ENABLED_NETWORKS`. Each connection must use the `foc_observer_query` role.
+Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and/or `FOC_MAINNET_QUERY_DATABASE_URL` for the networks served by `FOC_ENABLED_NETWORKS`. Each connection must use the `foc_observer_query` role. See the [server settings](server/README.md#shared-postgresql-hot-standbys) for the optional shared standby policy and [readiness endpoint](server/README.md#readiness).
 
 **Remote RPC (e.g. Glif):** set `CALIBNET_RPC_URL` and `MAINNET_RPC_URL`, and start without `lotus-proxy`:
 
