@@ -92,7 +92,7 @@ export interface QueryRoleAttributes {
   write_schemas: string[]
 }
 
-const QUERY_ROLE_SQL = `
+export const QUERY_ROLE_SQL = `
   WITH app_schemas AS (
     SELECT oid, nspname, nspowner FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
@@ -130,6 +130,8 @@ const QUERY_ROLE_SQL = `
         AND NOT EXISTS (
           SELECT FROM pg_depend d
           WHERE d.refclassid = 'pg_namespace'::regclass AND d.refobjid = n.oid
+            -- Default privilege entries describe grants for future objects.
+            AND d.classid <> 'pg_default_acl'::regclass
             AND NOT (d.classid = 'pg_extension'::regclass AND d.objid IN (SELECT oid FROM statement_stats))
             AND NOT EXISTS (
               SELECT FROM pg_depend member

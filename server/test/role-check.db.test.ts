@@ -6,9 +6,9 @@
  */
 
 import pg from "pg"
-import { afterAll, beforeAll, describe, expect, test } from "vitest"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest"
 import { getNetworkConfig } from "../src/networks.js"
-import { PonderClient, PONDER_OWNER_ROLE, QUERY_ROLE } from "../src/ponder-client.js"
+import { PonderClient, PONDER_OWNER_ROLE, QUERY_ROLE, QUERY_ROLE_SQL, type QueryRoleAttributes } from "../src/ponder-client.js"
 import { TABLES } from "../src/schema-defs.js"
 import { initParser } from "../src/sql-validator.js"
 import { assertDisposable } from "./disposable-postgres.js"
@@ -159,6 +159,39 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
 
   afterAll(async () => {
     await admin?.end()
+  })
+
+  describe("shared public schema catalog checks", () => {
+    beforeEach(async () => {
+      await assertDisposable(admin)
+      await admin.query("BEGIN")
+    })
+
+    afterEach(async () => {
+      await admin.query("ROLLBACK")
+    })
+
+    async function isStandardPublicSchema() {
+      const { rows } = await admin.query<QueryRoleAttributes>(QUERY_ROLE_SQL, ["observer", null, "^data_v[0-9]+$"])
+      return rows[0]!.standard_public_schema
+    }
+
+    test("recognizes pg_stat_statements extension members but rejects unrelated objects", async () => {
+      await admin.query("CREATE EXTENSION pg_stat_statements WITH SCHEMA public")
+      expect(await isStandardPublicSchema()).toBe(true)
+      await admin.query("CREATE VIEW public.application_view AS SELECT 1 AS id")
+      expect(await isStandardPublicSchema()).toBe(false)
+    })
+
+    test("default grants for another role do not populate an empty public schema", async () => {
+      await admin.query(`
+        CREATE ROLE zz_publisher NOLOGIN;
+        ALTER DEFAULT PRIVILEGES FOR ROLE zz_publisher IN SCHEMA public GRANT SELECT ON TABLES TO pg_monitor;
+      `)
+      expect(await isStandardPublicSchema()).toBe(true)
+      await admin.query("CREATE TABLE public.application_data (id int)")
+      expect(await isStandardPublicSchema()).toBe(false)
+    })
   })
 
   describe("RoleFixture refuses databases it didn't prepare", () => {
