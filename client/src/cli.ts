@@ -15,7 +15,7 @@
  */
 
 import { program } from "commander"
-import { callTool, callToolAndClose, configureMcpUrl, createMcpClient } from "./mcp-client.js"
+import { callTool, callToolAndClose, configureMcp, createMcpClient } from "./mcp-client.js"
 import { serveProxy } from "./mcp-proxy.js"
 import { escapeTerminalText, formatTerminalValue, stringifyTerminalSafeJson } from "./terminal.js"
 import { listProviderPages, type ProviderPageResult } from "./provider-pages.js"
@@ -29,16 +29,6 @@ function resolveNetwork(): NetworkName {
   return "mainnet"
 }
 
-function resolveApiUrl(opts?: { apiUrl?: string }): string {
-  const base = opts?.apiUrl ?? process.env.FOC_API_URL
-  if (!base) throw new Error("FOC_API_URL environment variable or --api-url is required")
-  return base.replace(/\/$/, "")
-}
-
-function mcpUrl(opts?: { apiUrl?: string }): string {
-  return `${resolveApiUrl(opts)}/mcp`
-}
-
 /** Affirmation param, we always send true since we're a CLI, not an agent. */
 const AFFIRM = { i_have_read_the_system_context: true }
 
@@ -48,12 +38,12 @@ program
   .description("FOC observability - MCP server and CLI for querying Filecoin Onchain Cloud data")
   .version(VERSION)
   .option("--api-url <url>", "foc-observer server URL (overrides FOC_API_URL env var)")
+  .option("-H, --header <name:value>", "HTTP header (repeatable, overrides matching FOC_API_HEADERS entries)",
+    (value: string, headers: string[]) => [...headers, value], [])
 
-// Configure MCP URL from global --api-url option before any command runs
 program.hook("preAction", () => {
-  const opts = program.opts()
-  const apiUrl = opts.apiUrl ?? process.env.FOC_API_URL
-  if (apiUrl) configureMcpUrl(apiUrl)
+  const { apiUrl, header } = program.opts()
+  configureMcp(apiUrl, header)
 })
 
 program
@@ -61,7 +51,7 @@ program
   .description("Run as MCP server (stdio transport, proxies to remote foc-observer)")
   .action(async () => {
     try {
-      await serveProxy(mcpUrl(program.opts()))
+      await serveProxy()
     } catch (err) {
       console.error(`Error: ${escapeTerminalText(err instanceof Error ? err.message : String(err))}`)
       process.exit(1)

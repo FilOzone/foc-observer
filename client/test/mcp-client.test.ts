@@ -1,13 +1,8 @@
-/**
- * Offline tests for the MCP client helpers.
- * Tests response parsing, error handling, and URL resolution.
- * No live server needed, mocks the MCP Client.
- */
-
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
-import { describe, expect, test, vi } from "vitest"
-import { callTool } from "../src/mcp-client.js"
+import { afterEach, describe, expect, test, vi } from "vitest"
+import { callTool, callToolAndClose, configureMcp, createMcpClient } from "../src/mcp-client.js"
+import { serveProxy } from "../src/mcp-proxy.js"
 
 function callToolWithResult(result: Partial<CallToolResult>): Promise<unknown> {
   const client = new Client({ name: "test", version: "1.0.0" })
@@ -66,12 +61,51 @@ describe("callTool response parsing", () => {
   })
 })
 
-describe("FOC_API_URL resolution", () => {
+describe("MCP connection settings", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    configureMcp(undefined, [])
+    vi.unstubAllEnvs()
+  })
+
   test("requires FOC_API_URL for createMcpClient", async () => {
-    const orig = process.env.FOC_API_URL
-    delete process.env.FOC_API_URL
-    const { createMcpClient } = await import("../src/mcp-client.js")
+    vi.stubEnv("FOC_API_URL", undefined)
     await expect(createMcpClient()).rejects.toThrow("FOC_API_URL")
-    if (orig) process.env.FOC_API_URL = orig
+  })
+
+  test.each([
+    ["CLI without FOC_API_URL", createMcpClient, undefined, "Bearer demo", 401],
+    ["serve with a different path", serveProxy, "https://example.invalid/api", "Bearer demo", 403],
+    ["CLI with a different origin", createMcpClient, "https://example.invalid:8443", null, 401],
+  ] as const)("%s scopes headers and hides gateway errors", async (_, connect, base, authorization, status) => {
+    vi.stubEnv("FOC_API_URL", base)
+    vi.stubEnv("FOC_API_HEADERS", '{"Authorization":"Bearer demo"}')
+    configureMcp("https://example.invalid/", ["X-Api-Key: demo-key"])
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("Invalid key demo-key", { status }))
+
+    await expect(connect()).rejects.toMatchObject({ code: status, message: expect.not.stringContaining("demo-key") })
+    const [url, init] = request.mock.calls[0]
+    expect(String(url)).toBe("https://example.invalid/mcp")
+    const headers = new Headers(init?.headers)
+    expect(headers.get("authorization")).toBe(authorization)
+    expect(headers.get("x-api-key")).toBe("demo-key")
+    expect(headers.get("content-type")).toBe("application/json")
+  })
+
+  test("sends environment headers on tool calls after initialization", async () => {
+    vi.stubEnv("FOC_API_URL", "https://example.invalid")
+    vi.stubEnv("FOC_API_HEADERS", '{"Authorization":"Bearer demo"}')
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      if (init?.method === "GET") return new Response(null, { status: 405 })
+      const { method, id, params } = JSON.parse(String(init?.body))
+      if (method === "notifications/initialized") return new Response(null, { status: 202 })
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer demo")
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } }
+        : { content: [{ type: "text", text: '{"ok":true}' }] }
+      return Response.json({ jsonrpc: "2.0", id, result })
+    })
+
+    await expect(callToolAndClose("get_status")).resolves.toEqual({ ok: true })
   })
 })

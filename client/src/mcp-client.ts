@@ -5,29 +5,44 @@
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { parseApiHeaders } from "./api-headers.js"
 import { VERSION } from "./version.js"
 
-let configuredMcpUrl: string | undefined
+let configuredApiUrl: string | undefined
+let headerFlags: string[] = []
 
-/** Set the MCP URL for all subsequent calls. Called once at CLI startup. */
-export function configureMcpUrl(apiUrl: string): void {
-  configuredMcpUrl = `${apiUrl.replace(/\/$/, "")}/mcp`
+export function configureMcp(apiUrl: string | undefined, headers: string[]): void {
+  configuredApiUrl = apiUrl
+  headerFlags = headers
 }
 
-function getDefaultMcpUrl(): string | undefined {
-  if (configuredMcpUrl) return configuredMcpUrl
-  return process.env.FOC_API_URL
-    ? `${process.env.FOC_API_URL.replace(/\/$/, "")}/mcp`
-    : undefined
+async function fetchThroughGateway(url: URL | string, init?: RequestInit): Promise<Response> {
+  // Let the SDK check redirect destinations before forwarding custom headers.
+  const response = await fetch(url, { ...init, redirect: "manual" })
+  if (response.status === 401 || response.status === 403) {
+    // The SDK includes HTTP error bodies in diagnostics. Gateways can echo credentials.
+    await response.body?.cancel().catch(() => {})
+    throw new StreamableHTTPError(response.status, `Access denied (HTTP ${response.status})`)
+  }
+  return response
 }
 
-export async function createMcpClient(mcpUrl?: string): Promise<Client> {
-  const url = mcpUrl ?? getDefaultMcpUrl()
-  if (!url) throw new Error("FOC_API_URL environment variable is required")
+export async function createMcpClient(mcpUrl?: string, name = "foc-observer-cli"): Promise<Client> {
+  const envUrl = process.env.FOC_API_URL
+  const apiUrl = configuredApiUrl ?? envUrl
+  const url = mcpUrl ?? (apiUrl && `${apiUrl.replace(/\/$/, "")}/mcp`)
+  if (!url) throw new Error("FOC_API_URL environment variable or --api-url is required")
 
-  const transport = new StreamableHTTPClientTransport(new URL(url))
-  const client = new Client({ name: "foc-observer-cli", version: VERSION })
+  const endpoint = new URL(url)
+  const envHeaders = process.env.FOC_API_HEADERS
+  const differentOrigin = envHeaders !== undefined && envUrl && new URL(envUrl).origin !== endpoint.origin
+  const headers = parseApiHeaders(differentOrigin ? undefined : envHeaders, headerFlags)
+  const transport = new StreamableHTTPClientTransport(endpoint, Array.from(headers).length ? {
+    requestInit: { headers },
+    fetch: fetchThroughGateway,
+  } : undefined)
+  const client = new Client({ name, version: VERSION })
   await client.connect(transport)
   return client
 }
