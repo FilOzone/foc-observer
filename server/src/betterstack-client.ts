@@ -22,6 +22,12 @@ const TABLES: Record<NetworkName, string> = {
   mainnet: "remote(t468215_infra_prod_metrics)",
 }
 
+// DealBot also emits retrievalStatus when verifying a new storage deal.
+const DEALBOT_METRIC_FILTER = `(
+      name = 'dataStorageStatus'
+      OR (name = 'retrievalStatus' AND tags['checkType'] = 'retrieval')
+    )`
+
 const QUANTIZED_HOURS = [1, 6, 12, 24, 72, 168, 720, 2160] as const
 type QuantizedHours = (typeof QUANTIZED_HOURS)[number]
 
@@ -173,7 +179,7 @@ FROM (
     greatest(0, maxMerge(value_max) - minMerge(value_min)) AS delta
   FROM {table}
   WHERE dt >= now() - INTERVAL ${hours} HOUR
-    AND name IN ('dataStorageStatus', 'retrievalStatus')
+    AND ${DEALBOT_METRIC_FILTER}
     AND tags['app'] = 'dealbot'
     ${providerFilter}
   GROUP BY series_id, provider_id, provider_name, provider_status, name, status_label
@@ -202,7 +208,7 @@ FROM (
     greatest(0, maxMerge(value_max) - minMerge(value_min)) AS delta
   FROM {table}
   WHERE dt >= now() - INTERVAL ${hours} HOUR
-    AND name IN ('dataStorageStatus', 'retrievalStatus')
+    AND ${DEALBOT_METRIC_FILTER}
     AND tags['app'] = 'dealbot'
     ${providerFilter}
   GROUP BY series_id, bucket, provider_id, provider_name, name, status_label
