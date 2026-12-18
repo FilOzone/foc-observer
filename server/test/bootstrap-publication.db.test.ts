@@ -82,6 +82,8 @@ describe.skipIf(!ADMIN_URL)("bootstrap public-view publication", () => {
     try {
       await owner.query(`
         CREATE SCHEMA data_v1;
+        CREATE TABLE data_v1._ponder_checkpoint (id text);
+        CREATE VIEW public._ponder_checkpoint AS SELECT * FROM data_v1._ponder_checkpoint;
         CREATE TABLE data_v1.fp_deposit (id text, amount numeric);
         CREATE TABLE data_v1.unrelated (id text, amount numeric);
         CREATE TABLE public.ponder_bookkeeping (id text);

@@ -58,8 +58,14 @@ class RoleFixture {
       "DROP SEQUENCE data_v1.ids; DROP TABLE data_v1.fp_deposit",
     )
     await this.step("CREATE VIEW public.fp_deposit AS SELECT * FROM data_v1.fp_deposit", "DROP VIEW public.fp_deposit")
+    await this.step(
+      "CREATE TABLE data_v1._ponder_checkpoint (id text); CREATE VIEW public._ponder_checkpoint AS SELECT * FROM data_v1._ponder_checkpoint",
+      "DROP VIEW public._ponder_checkpoint; DROP TABLE data_v1._ponder_checkpoint",
+    )
     await this.admin.query(`
       ALTER SCHEMA data_v1 OWNER TO ${PONDER_OWNER_ROLE};
+      ALTER TABLE data_v1._ponder_checkpoint OWNER TO ${PONDER_OWNER_ROLE};
+      ALTER VIEW public._ponder_checkpoint OWNER TO ${PONDER_OWNER_ROLE};
       ALTER TABLE data_v1.fp_deposit OWNER TO ${PONDER_OWNER_ROLE};
       ALTER SEQUENCE data_v1.ids OWNER TO ${PONDER_OWNER_ROLE};
       ALTER VIEW public.fp_deposit OWNER TO ${PONDER_OWNER_ROLE}`)
@@ -94,6 +100,9 @@ class RoleFixture {
       INSERT INTO observer_tables_v1.fp_deposit VALUES ('initial');
       CREATE TABLE observer_tables_v2.fp_deposit (id text);
       INSERT INTO observer_tables_v2.fp_deposit VALUES ('updated');
+      CREATE TABLE observer_tables_v1._ponder_checkpoint (id text);
+      CREATE TABLE observer_tables_v2._ponder_checkpoint (id text);
+      CREATE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint;
       CREATE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
       RESET ROLE;
       CREATE VIEW ozone.fp_deposit AS SELECT id FROM data_v1.fp_deposit;
@@ -315,9 +324,40 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       await admin.query(`
         CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS
           SELECT * FROM observer_tables_v2.fp_deposit;
+        CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS
+          SELECT * FROM observer_tables_v2._ponder_checkpoint;
       `)
       expect(await client.checkQueryRole()).toEqual({ role: QUERY_ROLE, problems: [] })
       expect((await client.querySql("SELECT id FROM fp_deposit")).rows).toEqual([{ id: "updated" }])
+    })
+
+    test("rejects a missing or filtered checkpoint without requiring SELECT on it", async () => {
+      try {
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit')
+        const { rows } = await admin.query(
+          "SELECT has_table_privilege($1, $2, 'SELECT') AS readable",
+          [QUERY_ROLE, '"foc-observer"._ponder_checkpoint'],
+        )
+        expect(rows[0].readable).toBe(false)
+        await admin.query('DROP VIEW "foc-observer"._ponder_checkpoint')
+        expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          CREATE VIEW "foc-observer"._ponder_checkpoint AS
+            SELECT * FROM observer_tables_v2._ponder_checkpoint WHERE id IS NOT NULL;
+          COMMIT;
+        `)
+        expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
+      } finally {
+        await admin.query(`
+          BEGIN;
+          SET LOCAL ROLE indexer;
+          CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint;
+          CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
+          COMMIT;
+        `)
+      }
     })
 
     test("stays unready before the first publication", async () => {
@@ -339,6 +379,8 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       await admin.query(`
         BEGIN;
         SET LOCAL ROLE indexer;
+        CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v2._ponder_checkpoint;
+        CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit;
         CREATE VIEW "foc-observer"._ponder_meta AS SELECT 1 AS id;
         ${publish}
         COMMIT;
@@ -346,6 +388,16 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       try {
         expect(await client.isReady()).toBe(true)
         expect((await client.listTables()).length).toBe(Object.keys(TABLES).length)
+        // Both deployments match the pattern. Replacing a view keeps its grants.
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit')
+        expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
+        expect(await client.isReady()).toBe(false)
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit')
+        expect(await client.isReady()).toBe(true)
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint')
+        expect(await client.isReady()).toBe(false)
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v2._ponder_checkpoint')
+        expect(await client.isReady()).toBe(true)
         await admin.query(`GRANT SELECT ON "foc-observer"._ponder_meta TO ${QUERY_ROLE}`)
         expect((await client.checkQueryRole()).problems).toContain("untrusted foc-observer views _ponder_meta")
         expect(await client.isReady()).toBe(false)
@@ -369,6 +421,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
           DROP VIEW "foc-observer"._ponder_meta;
           ${names.map(name => `DROP TABLE observer_tables_v2.${name} CASCADE;`).join("\n")}
           CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit;
+          CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint;
           GRANT SELECT ON "foc-observer".fp_deposit TO ${QUERY_ROLE};
           COMMIT;
         `)
