@@ -24,8 +24,12 @@ Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN
 
 `GET /ready` returns 200 when every enabled network has all the views in this
 server's event manifest with full SELECT access and passes the startup role
-checks. Missing views, unexpected grants and database errors return 503. Use `GET /status` for per-network
-diagnostics. Check RPC calls and indexer freshness separately.
+checks. Within each network, readable views must point to the same source
+schema as the published `_ponder_checkpoint` view. This check uses catalog
+dependencies and requires no SELECT grant on the checkpoint. A mixed
+publication, missing view, unexpected grant or database error returns 503.
+Use `GET /status` for per-network diagnostics. Check RPC calls and checkpoint
+progress separately.
 
 ## Development
 

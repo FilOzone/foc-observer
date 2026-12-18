@@ -112,13 +112,36 @@ export const QUERY_ROLE_SQL = `
     JOIN app_schemas n ON n.oid = e.extnamespace AND n.nspname = 'public'
     WHERE e.extname = 'pg_stat_statements'
   ),
-  readable_views AS (
-    SELECT c.oid, c.relname
+  publication_views AS (
+    SELECT c.oid, c.relname, c.relowner,
+      has_table_privilege(c.oid, 'SELECT') AS selectable,
+      has_any_column_privilege(c.oid, 'SELECT') AS column_readable,
+      -- pg_depend can contain one row per source column. Require exactly one source relation.
+      (SELECT min(d.refobjid)
+       FROM pg_rewrite rw
+       JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid
+         AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
+       WHERE rw.ev_class = c.oid AND rw.rulename = '_RETURN'
+       HAVING count(DISTINCT d.refobjid) = 1) AS source_oid
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = $1
-      AND c.relkind = 'v'
-      AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
+    WHERE n.nspname = $1 AND c.relkind = 'v'
+  ),
+  -- Read checkpoint dependencies from the catalogs, without SELECT on its contents.
+  trusted_views AS (
+    SELECT v.oid, v.relname, t.relnamespace AS source_schema
+    FROM publication_views v
+    JOIN pg_class t ON t.oid = v.source_oid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE (v.selectable OR v.column_readable OR v.relname = '_ponder_checkpoint')
+      AND v.relowner = (SELECT oid FROM expected_owner)
+      AND n.nspname ~ $3::text
+      AND t.relkind IN ('r', 'p') AND t.relname = v.relname AND t.relowner = v.relowner
+      AND btrim(regexp_replace(pg_get_viewdef(v.oid, true), '\\s+', ' ', 'g')) = (
+        SELECT format('SELECT %s FROM %I.%I;', string_agg(format('%I', attname), ', ' ORDER BY attnum),
+                      n.nspname, t.relname)
+        FROM pg_attribute WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped
+      )
   )
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
     (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
@@ -163,50 +186,14 @@ export const QUERY_ROLE_SQL = `
       ORDER BY 1
     ) AS read_relations,
     ARRAY(
-      SELECT relname::text FROM readable_views WHERE has_table_privilege(oid, 'SELECT')
+      SELECT relname::text FROM publication_views WHERE selectable
     ) AS selectable_views,
     ARRAY(
-      SELECT readable_view.relname::text
-      FROM readable_views readable_view
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM pg_class view_relation
-        JOIN pg_namespace view_namespace ON view_namespace.oid = view_relation.relnamespace
-        JOIN pg_rewrite rewrite_rule ON rewrite_rule.ev_class = view_relation.oid
-        JOIN pg_depend dependency ON dependency.classid = 'pg_rewrite'::regclass
-          AND dependency.objid = rewrite_rule.oid
-          AND dependency.refclassid = 'pg_class'::regclass
-          AND dependency.deptype = 'n'
-        JOIN pg_class source_relation ON source_relation.oid = dependency.refobjid
-        JOIN pg_namespace source_namespace ON source_namespace.oid = source_relation.relnamespace
-        WHERE view_relation.oid = readable_view.oid
-          AND view_namespace.nspname = $1
-          AND view_relation.relowner = (SELECT oid FROM expected_owner)
-          AND source_namespace.nspname ~ $3::text
-          AND source_relation.relkind IN ('r', 'p')
-          AND source_relation.relname = readable_view.relname
-          AND source_relation.relowner = (SELECT oid FROM expected_owner)
-          AND NOT EXISTS (
-            SELECT 1
-            FROM pg_depend other_dependency
-            WHERE other_dependency.classid = 'pg_rewrite'::regclass
-              AND other_dependency.objid = rewrite_rule.oid
-              AND other_dependency.refclassid = 'pg_class'::regclass
-              AND other_dependency.deptype = 'n'
-              AND other_dependency.refobjid <> source_relation.oid
-          )
-          AND btrim(regexp_replace(pg_get_viewdef(view_relation.oid, true), '\\s+', ' ', 'g')) = (
-            SELECT format(
-              'SELECT %s FROM %I.%I;',
-              string_agg(format('%I', attribute.attname), ', ' ORDER BY attribute.attnum),
-              source_namespace.nspname,
-              source_relation.relname
-            )
-            FROM pg_attribute attribute
-            WHERE attribute.attrelid = source_relation.oid
-              AND attribute.attnum > 0
-              AND NOT attribute.attisdropped
-          )
+      SELECT v.relname::text FROM publication_views v
+      WHERE (v.selectable OR v.column_readable) AND NOT EXISTS (
+        SELECT FROM trusted_views source
+        JOIN trusted_views checkpoint ON checkpoint.source_schema = source.source_schema
+        WHERE source.oid = v.oid AND checkpoint.relname = '_ponder_checkpoint'
       )
       ORDER BY 1
     ) AS invalid_views,
