@@ -85,9 +85,31 @@ Claude Code/Desktop
 |--------|----------|-------------|
 | `--api-url <url>` | Yes* | foc-observer server URL (e.g. `https://your-server.example.com`) |
 | `FOC_API_URL` env | Yes* | Same, as environment variable. `--api-url` takes precedence. |
+| `-H, --header <name:value>` | No | Add an HTTP header. Repeat for multiple headers. |
+| `FOC_API_HEADERS` env | No | JSON object mapping HTTP header names to string values. |
 | `FOC_NETWORK` env | No | Default network for CLI commands (`mainnet` or `calibnet`, default: `mainnet`) |
 
 *One of `--api-url` or `FOC_API_URL` must be provided.
+
+### Authentication headers
+
+If a gateway protects your endpoint, set `FOC_API_HEADERS` in the environment of the CLI or the `serve` process. Both send the headers on every remote MCP request, including initialization. Use a trusted HTTPS endpoint.
+
+```bash
+export FOC_API_URL=https://your-server.example.com
+export FOC_API_HEADERS='{"Authorization":"Bearer example-token","X-API-Key":"example-key"}'
+foc-observer status
+```
+
+When you pass `--api-url`, the client uses `FOC_API_HEADERS` only if `FOC_API_URL` is unset or has the same scheme, host and port. If `FOC_API_URL` is invalid or points to a different origin, only the custom headers supplied with `-H` apply.
+
+For requests with custom headers, the CLI and proxy report HTTP error codes and omit response bodies that could contain credentials.
+
+For a single command, repeat `-H`. Names are case-insensitive and the last flag for a name overrides earlier flags and the environment value. Prefer injecting secrets through the environment because command arguments can appear in shell history and process lists.
+
+```bash
+foc-observer status -H 'X-Client-ID: example' -H 'X-Region: west'
+```
 
 ## CLI Commands
 
