@@ -88,14 +88,4 @@ export class DealbotClient {
     }
     return this.get(network, `/v1/metrics/daily/recent?${new URLSearchParams({ days: String(days) })}`)
   }
-
-  /** Deal failure summary. */
-  async getFailedDealsSummary(network: NetworkName): Promise<Tagged> {
-    return this.get(network, "/v1/metrics/failed-deals/summary")
-  }
-
-  /** Retrieval failure summary. */
-  async getFailedRetrievalsSummary(network: NetworkName): Promise<Tagged> {
-    return this.get(network, "/v1/metrics/failed-retrievals/summary")
-  }
 }

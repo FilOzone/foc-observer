@@ -159,7 +159,7 @@ When connected as an MCP server, agents get access to:
 | Knowledge | `get_system_context` (mandatory first call) |
 | Events (SQL) | `query_sql`, `list_tables`, `describe_table`, `get_status` |
 | Contract State | `get_providers`, `get_provider`, `get_dataset`, `get_dataset_proving`, `get_rail`, `get_pricing`, `get_account`, `get_auction` |
-| Quality Metrics | `get_dealbot_stats`, `get_dealbot_providers`, `get_dealbot_provider_detail`, `get_dealbot_daily`, `get_dealbot_failures` |
+| Quality Metrics | `get_dealbot_stats`, `get_dealbot_providers`, `get_dealbot_provider_detail`, `get_dealbot_daily` |
 | Proving Health | `get_proving_health`, `get_proving_dataset`, `get_proving_health_goldsky`, `get_proving_dataset_goldsky` |
 
 Call `get_system_context` with `{}` before analytical work to receive the complete protocol and data-interpretation guide. Analytical tools require `i_have_read_the_system_context: true`. Use `describe_table` for field units.
