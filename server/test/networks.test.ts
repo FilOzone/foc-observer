@@ -28,13 +28,13 @@ describe("getNetworkConfig", () => {
     expect(getNetworkConfig("calibnet").queryDatabaseUrl).toBeUndefined()
   })
 
-  test("shared standby mode is opt-in and rejects misspelled policies", () => {
+  test("broader database reads require an explicit opt-in", () => {
     vi.stubEnv("FOC_DB_MODE", undefined)
     expect(getNetworkConfig("mainnet").queryDatabaseMode).toBe("strict")
+    vi.stubEnv("FOC_DB_MODE", "relaxed")
+    expect(getNetworkConfig("calibnet").queryDatabaseMode).toBe("relaxed")
     vi.stubEnv("FOC_DB_MODE", "shared-standby")
-    expect(getNetworkConfig("calibnet").queryDatabaseMode).toBe("shared-standby")
-    vi.stubEnv("FOC_DB_MODE", "standby")
-    expect(() => getNetworkConfig("mainnet")).toThrow(/FOC_DB_MODE/)
+    expect(() => getNetworkConfig("mainnet")).toThrow(/FOC_DB_MODE must be strict or relaxed/)
   })
 
   test("reads the deployment's view schema, source pattern and owner override", () => {

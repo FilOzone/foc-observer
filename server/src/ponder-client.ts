@@ -55,8 +55,8 @@ const DATABASE_IDENTIFIER = /^[a-z_][a-z0-9_-]{0,62}$/
 const QUERY_SEARCH_PATH_SQL = "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1::text), true)"
 
 /**
- * Role attributes read by PonderClient.checkQueryRole. Schema lists exclude pg_* and
- * information_schema. Names are cast to text because node-postgres leaves name[] unparsed.
+ * Role attributes read by PonderClient.checkQueryRole.
+ * Names are cast to text because node-postgres leaves name[] unparsed.
  */
 export interface QueryRoleAttributes {
   /** The role the connection authenticated as (session_user). */
@@ -69,23 +69,17 @@ export interface QueryRoleAttributes {
   rolreplication: boolean
   rolbypassrls: boolean
   db_create: boolean
-  db_temp: boolean
-  in_recovery: boolean
-  public_temp: boolean
-  /** PUBLIC usage with no objects except PostgreSQL's own statement statistics. */
-  standard_public_schema: boolean
-  /** Roles this role is a direct member of, built-in or custom. */
-  member_of: string[]
+  unexpected_temp: boolean
+  unsafe_memberships: string[]
   /** Schemas where the role can create objects. */
   create_schemas: string[]
   /** Whether the configured views schema exists and can be used by the role. */
   views_schema_usage: boolean
   /** A missing owner cannot be detected from the views while a schema is empty. */
   owner_exists: boolean
-  /** Schemas other than the configured views schema that the role can use. */
+  /** Extra schema and relation reads outside the strict allow-list. */
   usage_schemas: string[]
-  /** Relations the role can read, including their relation kind and column-level grants. */
-  read_relations: string[]
+  extra_relations: string[]
   /** Published views with full table-level SELECT, excluding partial column grants. */
   selectable_views: string[]
   /** Readable views that the indexer did not publish as direct projections. */
@@ -94,7 +88,8 @@ export interface QueryRoleAttributes {
   write_schemas: string[]
 }
 
-export const QUERY_ROLE_SQL = `
+const EVENT_TABLES = Object.keys(TABLES)
+const QUERY_ROLE_SQL = `
   WITH app_schemas AS (
     SELECT oid, nspname, nspowner FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
@@ -105,15 +100,8 @@ export const QUERY_ROLE_SQL = `
       ELSE (SELECT oid FROM pg_roles WHERE rolname = $2::name)
     END AS oid
   ),
-  -- Verify extension membership from the catalogs. Names alone are not proof of origin.
-  statement_stats AS (
-    SELECT e.oid FROM pg_extension e
-    JOIN pg_roles owner ON owner.oid = e.extowner AND owner.rolsuper
-    JOIN app_schemas n ON n.oid = e.extnamespace AND n.nspname = 'public'
-    WHERE e.extname = 'pg_stat_statements'
-  ),
-  publication_views AS (
-    SELECT c.oid, c.relname, c.relowner,
+  publication AS (
+    SELECT c.oid, c.relname, c.relowner, c.relkind,
       has_table_privilege(c.oid, 'SELECT') AS selectable,
       has_any_column_privilege(c.oid, 'SELECT') AS column_readable,
       -- pg_depend can contain one row per source column. Require exactly one source relation.
@@ -125,15 +113,18 @@ export const QUERY_ROLE_SQL = `
        HAVING count(DISTINCT d.refobjid) = 1) AS source_oid
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = $1 AND c.relkind = 'v'
+    -- Broader reads can include unrelated views. Check every event name, even if a table occupies it.
+    WHERE n.nspname = $1 AND CASE WHEN $4::boolean
+      THEN c.relname = ANY($5::name[]) OR c.relname = '_ponder_checkpoint'
+      ELSE c.relkind = 'v' END
   ),
   -- Read checkpoint dependencies from the catalogs, without SELECT on its contents.
   trusted_views AS (
     SELECT v.oid, v.relname, t.relnamespace AS source_schema
-    FROM publication_views v
+    FROM publication v
     JOIN pg_class t ON t.oid = v.source_oid
     JOIN pg_namespace n ON n.oid = t.relnamespace
-    WHERE (v.selectable OR v.column_readable OR v.relname = '_ponder_checkpoint')
+    WHERE v.relkind = 'v' AND (v.selectable OR v.column_readable OR v.relname = '_ponder_checkpoint')
       AND v.relowner = (SELECT oid FROM expected_owner)
       AND n.nspname ~ $3::text
       AND t.relkind IN ('r', 'p') AND t.relname = v.relname AND t.relowner = v.relowner
@@ -145,51 +136,42 @@ export const QUERY_ROLE_SQL = `
   )
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
     (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
-    has_database_privilege(current_database(), 'CREATE') AS db_create,
-    has_database_privilege(current_database(), 'TEMPORARY') AS db_temp,
-    pg_catalog.pg_is_in_recovery() AS in_recovery,
-    has_database_privilege('public', current_database(), 'TEMPORARY') AS public_temp,
-    EXISTS (
-      SELECT FROM app_schemas n WHERE n.nspname = 'public'
-        AND has_schema_privilege('public', n.oid, 'USAGE')
-        AND NOT EXISTS (
-          SELECT FROM pg_depend d
-          WHERE d.refclassid = 'pg_namespace'::regclass AND d.refobjid = n.oid
-            -- Default privilege entries describe grants for future objects.
-            AND d.classid <> 'pg_default_acl'::regclass
-            AND NOT (d.classid = 'pg_extension'::regclass AND d.objid IN (SELECT oid FROM statement_stats))
-            AND NOT EXISTS (
-              SELECT FROM pg_depend member
-              WHERE member.classid = d.classid AND member.objid = d.objid
-                AND member.deptype = 'e' AND member.refclassid = 'pg_extension'::regclass
-                AND member.refobjid IN (SELECT oid FROM statement_stats)
-            )
-        )
-    ) AS standard_public_schema,
+    has_database_privilege(current_database(), 'CREATE') OR pg_has_role('pg_database_owner', 'USAGE') AS db_create,
+    has_database_privilege(current_database(), 'TEMPORARY') AND
+      (NOT $4 OR NOT has_database_privilege('public', current_database(), 'TEMPORARY')) AS unexpected_temp,
     ARRAY(
+      -- Allow only an inherited data reader that grants no further roles or administration.
       SELECT g.rolname::text FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
-      WHERE m.member = r.oid ORDER BY 1
-    ) AS member_of,
-    ARRAY(SELECT nspname::text FROM app_schemas WHERE has_schema_privilege(oid, 'CREATE') ORDER BY 1) AS create_schemas,
+      WHERE m.member = r.oid AND NOT (
+        $4 AND g.rolname = 'pg_read_all_data' AND m.inherit_option AND NOT m.admin_option
+        AND NOT EXISTS (SELECT FROM pg_auth_members parent WHERE parent.member = g.oid)
+      )
+      ORDER BY 1
+    ) AS unsafe_memberships,
+    ARRAY(
+      SELECT nspname::text FROM pg_namespace
+      WHERE nspowner = r.oid OR has_schema_privilege(oid, 'CREATE') ORDER BY 1
+    ) AS create_schemas,
     EXISTS (SELECT 1 FROM app_schemas WHERE nspname = $1 AND has_schema_privilege(oid, 'USAGE')) AS views_schema_usage,
     ARRAY(
-      SELECT nspname::text FROM app_schemas WHERE nspname <> $1 AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
+      SELECT nspname::text FROM app_schemas WHERE NOT $4 AND nspname <> $1 AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
     ) AS usage_schemas,
     ARRAY(
       SELECT s.nspname::text || '.' || c.relname::text || ':' || c.relkind::text
       FROM pg_class c
       JOIN app_schemas s ON s.oid = c.relnamespace
-      WHERE has_schema_privilege(s.oid, 'USAGE')
+      WHERE NOT $4 AND has_schema_privilege(s.oid, 'USAGE')
+        AND NOT (s.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($5::name[]))
         AND ((c.relkind IN ('r', 'v', 'm', 'p', 'f')
           AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')))
         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT')))
       ORDER BY 1
-    ) AS read_relations,
+    ) AS extra_relations,
     ARRAY(
-      SELECT relname::text FROM publication_views WHERE selectable
+      SELECT relname::text FROM publication WHERE relkind = 'v' AND selectable
     ) AS selectable_views,
     ARRAY(
-      SELECT v.relname::text FROM publication_views v
+      SELECT v.relname::text FROM publication v
       WHERE (v.selectable OR v.column_readable) AND NOT EXISTS (
         SELECT FROM trusted_views source
         JOIN trusted_views checkpoint ON checkpoint.source_schema = source.source_schema
@@ -201,7 +183,7 @@ export const QUERY_ROLE_SQL = `
       SELECT DISTINCT s.nspname::text FROM pg_class c JOIN app_schemas s ON s.oid = c.relnamespace
       WHERE c.relowner = r.oid
         OR (c.relkind IN ('r', 'v', 'm', 'p', 'f')
-          AND (has_table_privilege(c.oid, 'DELETE, TRUNCATE, TRIGGER')
+          AND (has_table_privilege(c.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
             OR has_any_column_privilege(c.oid, 'INSERT, UPDATE')))
         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'USAGE, UPDATE'))
       ORDER BY 1
@@ -213,7 +195,6 @@ export const QUERY_ROLE_SQL = `
 export function queryRoleProblems(
   attrs: QueryRoleAttributes,
   viewsSchema = DEFAULT_VIEWS_SCHEMA,
-  mode: NetworkConfig["queryDatabaseMode"] = "strict",
 ): string[] {
   const problems: string[] = []
   // A login other than the query role means the server holds other credentials,
@@ -226,33 +207,14 @@ export function queryRoleProblems(
   if (attrs.rolreplication) problems.push("REPLICATION")
   if (attrs.rolbypassrls) problems.push("BYPASSRLS")
   if (attrs.db_create) problems.push("CREATE on the database")
-  // A PostgreSQL hot standby prohibits temporary tables even with the default PUBLIC grant.
-  const standby = mode === "shared-standby" && attrs.in_recovery
-  if (mode === "shared-standby" && !standby) problems.push("FOC_DB_MODE requires a PostgreSQL hot standby")
-  if (attrs.db_temp && !(standby && attrs.public_temp)) problems.push("TEMPORARY on the database")
-  if (attrs.member_of.length > 0) problems.push(`member of ${attrs.member_of.join(", ")}`)
+  if (attrs.unexpected_temp) problems.push("TEMPORARY on the database")
+  if (attrs.unsafe_memberships.length > 0) problems.push(`member of ${attrs.unsafe_memberships.join(", ")}`)
   if (attrs.create_schemas.length > 0) problems.push(`CREATE on schema ${attrs.create_schemas.join(", ")}`)
   if (viewsSchema !== DEFAULT_VIEWS_SCHEMA && !attrs.views_schema_usage) {
     problems.push(`cannot use schema ${viewsSchema}`)
   }
-  const sharedPublic = standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA && attrs.standard_public_schema
-  const extra = attrs.usage_schemas.filter(name => !(sharedPublic && name === "public"))
-  if (extra.length > 0) problems.push(`USAGE on schema ${extra.join(", ")}`)
-  const viewsPrefix = `${viewsSchema}.`
-  const unexpectedReadableRelations = attrs.read_relations.filter((relation) => {
-    if (sharedPublic && (relation === "public.pg_stat_statements:v" || relation === "public.pg_stat_statements_info:v")) {
-      return false
-    }
-    // Ponder recreates these alongside event views. Both still undergo the projection checks.
-    if (standby && viewsSchema !== DEFAULT_VIEWS_SCHEMA &&
-        (relation === `${viewsPrefix}_ponder_meta:v` || relation === `${viewsPrefix}_ponder_checkpoint:v`)) {
-      return false
-    }
-    return !relation.startsWith(viewsPrefix) ||
-      !relation.endsWith(":v") ||
-      !Object.hasOwn(TABLES, relation.slice(viewsPrefix.length, -2))
-  })
-  if (unexpectedReadableRelations.length > 0) problems.push(`can read relations ${unexpectedReadableRelations.join(", ")}`)
+  if (attrs.usage_schemas.length > 0) problems.push(`USAGE on schema ${attrs.usage_schemas.join(", ")}`)
+  if (attrs.extra_relations.length > 0) problems.push(`can read relations ${attrs.extra_relations.join(", ")}`)
   if (attrs.invalid_views.length > 0) {
     problems.push(`untrusted ${viewsSchema} views ${attrs.invalid_views.join(", ")}`)
   }
@@ -390,7 +352,7 @@ export class PonderClient {
       max: POOL_SIZE,
       connectionTimeoutMillis: 2_000,
       statement_timeout: 30_000,
-      ...(network.queryDatabaseMode === "shared-standby" && {
+      ...(network.queryDatabaseMode === "relaxed" && {
         options: "-c default_transaction_read_only=on -c search_path=pg_catalog",
         lock_timeout: 5_000,
         idle_in_transaction_session_timeout: 30_000,
@@ -404,12 +366,14 @@ export class PonderClient {
   }
 
   private async inspectRole(db: pg.Pool | pg.PoolClient) {
-    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern])
+    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [
+      this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern, this.network.queryDatabaseMode === "relaxed", EVENT_TABLES,
+    ])
     const attrs = rows[0]
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
     const problems = this.network.queryIndexerOwner && !attrs.owner_exists
       ? ["the role configured in FOC_DB_INDEXER_OWNER does not exist"]
-      : queryRoleProblems(attrs, this.viewsSchema, this.network.queryDatabaseMode)
+      : queryRoleProblems(attrs, this.viewsSchema)
     return { attrs, problems }
   }
 
@@ -457,17 +421,9 @@ export class PonderClient {
     // pg enqueues synchronously in connect(); admit at most one waiting wave per network.
     if (this.queryPool.waitingCount >= POOL_SIZE) throw new ServiceUnavailableError("Database busy. Retry later.")
     const queued = this.queryPool.idleCount === 0 && this.queryPool.totalCount >= POOL_SIZE
-    let client: pg.PoolClient | undefined
     try {
-      client = await this.queryPool.connect()
-      // Promotion can leave an existing session connected to the new primary.
-      if (this.network.queryDatabaseMode === "shared-standby") {
-        const result = await client.query("SELECT pg_catalog.pg_is_in_recovery() AS standby")
-        if (result.rows[0]?.standby !== true) throw new Error("Expected a hot standby")
-      }
-      return client
+      return await this.queryPool.connect()
     } catch (cause) {
-      client?.release(true)
       throw new ServiceUnavailableError(queued ? "Database busy. Retry later." : "Database unavailable. Retry later.", { cause })
     }
   }
@@ -570,7 +526,7 @@ export class PonderClient {
       const { attrs, problems } = await this.inspectRole(client)
       if (problems.length || !attrs.views_schema_usage) return false
       const granted = new Set(attrs.selectable_views)
-      return Object.keys(TABLES).every(name => granted.has(name))
+      return EVENT_TABLES.every(name => granted.has(name))
     } finally {
       client.release()
     }
