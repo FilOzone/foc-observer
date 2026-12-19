@@ -89,7 +89,7 @@ export interface QueryRoleAttributes {
 }
 
 const EVENT_TABLES = Object.keys(TABLES)
-const QUERY_ROLE_SQL = `
+const PUBLICATION_SQL = `
   WITH app_schemas AS (
     SELECT oid, nspname, nspowner FROM pg_namespace
     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
@@ -102,7 +102,7 @@ const QUERY_ROLE_SQL = `
   ),
   publication AS (
     SELECT c.oid, c.relname, c.relowner, c.relkind,
-      has_table_privilege(c.oid, 'SELECT') AS selectable,
+      has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT') AS selectable,
       has_any_column_privilege(c.oid, 'SELECT') AS column_readable,
       -- pg_depend can contain one row per source column. Require exactly one source relation.
       (SELECT min(d.refobjid)
@@ -120,7 +120,8 @@ const QUERY_ROLE_SQL = `
   ),
   -- Read checkpoint dependencies from the catalogs, without SELECT on its contents.
   trusted_views AS (
-    SELECT v.oid, v.relname, t.relnamespace AS source_schema
+    SELECT v.oid, v.relname, v.selectable, t.relnamespace AS source_schema,
+      GREATEST(t.reltuples, 0)::bigint AS row_estimate
     FROM publication v
     JOIN pg_class t ON t.oid = v.source_oid
     JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -133,7 +134,18 @@ const QUERY_ROLE_SQL = `
                       n.nspname, t.relname)
         FROM pg_attribute WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped
       )
-  )
+  ),
+  current_views AS (
+    SELECT source.* FROM trusted_views source
+    JOIN trusted_views checkpoint ON checkpoint.source_schema = source.source_schema
+    WHERE checkpoint.relname = '_ponder_checkpoint'
+  )`
+
+const READABLE_VIEWS_SQL = `${PUBLICATION_SQL}
+  SELECT relname::text AS name, row_estimate FROM current_views
+  WHERE selectable AND relname = ANY($5::name[])`
+
+const QUERY_ROLE_SQL = `${PUBLICATION_SQL}
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
     (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
     has_database_privilege(current_database(), 'CREATE') OR pg_has_role('pg_database_owner', 'USAGE') AS db_create,
@@ -172,11 +184,7 @@ const QUERY_ROLE_SQL = `
     ) AS selectable_views,
     ARRAY(
       SELECT v.relname::text FROM publication v
-      WHERE (v.selectable OR v.column_readable) AND NOT EXISTS (
-        SELECT FROM trusted_views source
-        JOIN trusted_views checkpoint ON checkpoint.source_schema = source.source_schema
-        WHERE source.oid = v.oid AND checkpoint.relname = '_ponder_checkpoint'
-      )
+      WHERE (v.selectable OR v.column_readable) AND NOT EXISTS (SELECT FROM current_views WHERE oid = v.oid)
       ORDER BY 1
     ) AS invalid_views,
     ARRAY(
@@ -206,10 +214,10 @@ export function queryRoleProblems(
   if (attrs.rolcreatedb) problems.push("CREATEDB")
   if (attrs.rolreplication) problems.push("REPLICATION")
   if (attrs.rolbypassrls) problems.push("BYPASSRLS")
-  if (attrs.db_create) problems.push("CREATE on the database")
+  if (attrs.db_create) problems.push("owns the database or has CREATE on it")
   if (attrs.unexpected_temp) problems.push("TEMPORARY on the database")
   if (attrs.unsafe_memberships.length > 0) problems.push(`member of ${attrs.unsafe_memberships.join(", ")}`)
-  if (attrs.create_schemas.length > 0) problems.push(`CREATE on schema ${attrs.create_schemas.join(", ")}`)
+  if (attrs.create_schemas.length > 0) problems.push(`owns or has CREATE on schema ${attrs.create_schemas.join(", ")}`)
   if (viewsSchema !== DEFAULT_VIEWS_SCHEMA && !attrs.views_schema_usage) {
     problems.push(`cannot use schema ${viewsSchema}`)
   }
@@ -352,8 +360,11 @@ export class PonderClient {
       max: POOL_SIZE,
       connectionTimeoutMillis: 2_000,
       statement_timeout: 30_000,
+      // pg_get_viewdef must qualify the backing schema regardless of URL startup options.
+      onConnect: async client => {
+        await client.query("SET search_path = pg_catalog; SET default_transaction_read_only = on")
+      },
       ...(network.queryDatabaseMode === "relaxed" && {
-        options: "-c default_transaction_read_only=on -c search_path=pg_catalog",
         lock_timeout: 5_000,
         idle_in_transaction_session_timeout: 30_000,
       }),
@@ -365,10 +376,13 @@ export class PonderClient {
     this.queryPool.on("error", error => logBackendError("postgres", "idle_connection", error, network.name))
   }
 
+  private viewParams(tables: string[], scoped = true) {
+    return [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern, scoped, tables]
+  }
+
   private async inspectRole(db: pg.Pool | pg.PoolClient) {
-    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [
-      this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern, this.network.queryDatabaseMode === "relaxed", EVENT_TABLES,
-    ])
+    const params = this.viewParams(EVENT_TABLES, this.network.queryDatabaseMode === "relaxed")
+    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, params)
     const attrs = rows[0]
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
     const problems = this.network.queryIndexerOwner && !attrs.owner_exists
@@ -388,17 +402,30 @@ export class PonderClient {
 
   static readonly MAX_ROWS = MAX_ROWS
 
+  private async prepareQuery(client: pg.PoolClient, references: ReadonlySet<string>) {
+    if (this.network.queryDatabaseMode === "relaxed" && references.size) {
+      // Use manifest identifiers in a stable order. Lock before the first SELECT takes a
+      // snapshot so a publisher cannot replace a checked view before the query uses it.
+      const tables = EVENT_TABLES.filter(name => references.has(name))
+      const targets = tables.map(name => `${pg.escapeIdentifier(this.viewsSchema)}.${pg.escapeIdentifier(name)}`)
+      await client.query(`LOCK TABLE ${targets.join(", ")} IN ACCESS SHARE MODE`)
+      const views = await client.query(READABLE_VIEWS_SQL, this.viewParams(tables))
+      if (views.rowCount !== references.size) throw new ServiceUnavailableError("Event views unavailable. Retry later.")
+    }
+    await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
+  }
+
   /**
    * Server-side query. Passes the same validator as caller SQL; values travel as
    * bound parameters ($1, $2, ...), never as query text. Unlike querySql there is
    * no row cap.
    */
   async queryInternal(rawSql: string, params: ReadonlyArray<string | number | null> = []): Promise<SqlResult> {
-    const { sql } = validateSql(rawSql)
+    const { sql, tables } = validateSql(rawSql)
     const client = await this.acquire()
     try {
       await client.query("BEGIN TRANSACTION READ ONLY")
-      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
+      await this.prepareQuery(client, tables)
       const result = await client.query(sql, [...params])
       await client.query("COMMIT")
       const columns = result.fields.map((f) => f.name)
@@ -428,10 +455,10 @@ export class PonderClient {
     }
   }
 
-  private async queryRaw(sql: string, params?: string[]): Promise<pg.QueryResult> {
+  private async queryMetadata(sql: string, tables: string[]): Promise<pg.QueryResult> {
     const client = await this.acquire()
     try {
-      return await client.query(sql, params)
+      return await client.query(sql, this.viewParams(tables))
     } finally {
       client.release()
     }
@@ -444,13 +471,13 @@ export class PonderClient {
       delete metrics.limitHit
     }
     // sql is normalized (trailing semicolons stripped) for the cursor wrapper.
-    const { isExplain, sql } = validateSql(rawSql)
+    const { isExplain, sql, tables } = validateSql(rawSql)
     const client = await this.acquire()
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
       // Limit multi-fetch transactions, but let a single slow statement cancel first.
       await client.query("SET LOCAL transaction_timeout = '60s'")
-      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
+      await this.prepareQuery(client, tables)
 
       if (isExplain) {
         // EXPLAIN is a utility statement and PostgreSQL cannot declare a cursor
@@ -533,24 +560,7 @@ export class PonderClient {
   }
 
   async listTables(): Promise<TableInfo[]> {
-    // Resolve views to their backing tables for the planner's row estimate (MAX across a join).
-    const result = await this.queryRaw(`
-      SELECT rel.relname AS name,
-        COALESCE((
-          SELECT MAX(GREATEST(t.reltuples, 0))::bigint
-          FROM pg_rewrite rw
-          JOIN pg_depend d ON d.objid = rw.oid AND d.classid = 'pg_rewrite'::regclass
-            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
-          JOIN pg_class t ON t.oid = d.refobjid AND t.relkind IN ('r', 'p')
-          WHERE rw.ev_class = rel.oid
-        ), 0) AS row_estimate
-      FROM pg_class rel
-      JOIN pg_namespace n ON n.oid = rel.relnamespace AND n.nspname = $1
-      WHERE rel.relkind = 'v'
-        AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(rel.oid, 'SELECT')
-      ORDER BY rel.relname
-    `, [this.viewsSchema])
-
+    const result = await this.queryMetadata(`${READABLE_VIEWS_SQL} ORDER BY name`, EVENT_TABLES)
     const tables: TableInfo[] = []
     for (const row of result.rows as Record<string, unknown>[]) {
       const name = row.name as string
@@ -565,12 +575,13 @@ export class PonderClient {
 
   async describeTable(tableName: string): Promise<ColumnInfo[]> {
     if (!Object.hasOwn(TABLES, tableName)) return []
-    const result = await this.queryRaw(
-      `SELECT column_name, data_type, is_nullable
-       FROM information_schema.columns
-       WHERE table_schema = $1 AND table_name = $2
-       ORDER BY ordinal_position`,
-      [this.viewsSchema, tableName]
+    const result = await this.queryMetadata(
+      `SELECT c.column_name, c.data_type, c.is_nullable
+       FROM information_schema.columns c
+       JOIN (${READABLE_VIEWS_SQL}) v ON v.name = c.table_name
+       WHERE c.table_schema = $1
+       ORDER BY c.ordinal_position`,
+      [tableName],
     )
 
     const notes = columnNotes(tableName)

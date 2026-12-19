@@ -84,8 +84,10 @@ For FilOzone, set `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_SOURCE_SCHEMA_P
 ### Database role checks
 
 Use PostgreSQL 17 or later. `FOC_DB_MODE` applies to all enabled networks.
-Give `foc_observer_query`
-`USAGE` on the views schema and `SELECT` on the published event views.
+Give `foc_observer_query` `USAGE` on the views schema and `SELECT` on the
+published event views. The server sets `search_path=pg_catalog` and
+`default_transaction_read_only=on` after each connection opens. Other
+startup options such as the time zone are preserved.
 
 - `strict` (default) requires the dedicated login to have no role memberships,
   no temporary-table privilege and no application reads beyond the event
@@ -108,3 +110,8 @@ database and schema creation rights, and ownership or write access to
 application relations, including column and sequence grants. Both require
 event views to be direct projections owned by the expected indexer and
 backed by the same deployment as `_ponder_checkpoint`.
+
+In `relaxed` mode each query locks its referenced event views in
+`ACCESS SHARE` mode and verifies them inside the read-only transaction.
+A publisher replacing a view may wait for readers to finish. Table and
+column discovery return only verified event views.

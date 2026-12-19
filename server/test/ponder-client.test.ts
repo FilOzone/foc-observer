@@ -18,9 +18,11 @@ const mockQuery = vi.fn()
 const mockRelease = vi.fn()
 const poolConnectionStrings: string[] = []
 
-vi.mock("pg", () => {
+vi.mock("pg", async (importOriginal) => {
+  const { default: pg } = await importOriginal<typeof import("pg")>()
   return {
     default: {
+      escapeIdentifier: pg.escapeIdentifier,
       Pool: class MockPool extends EventEmitter {
         constructor(options: { connectionString: string }) {
           super()
@@ -44,7 +46,10 @@ vi.mock("pg", () => {
 const { PonderClient, queryRoleProblems } = await import("../src/ponder-client.js")
 
 const QUERY_URL = "postgres://foc_observer_query@database/ponder"
-const QUERY_CONFIG = getNetworkConfig("calibnet", { queryDatabaseUrl: QUERY_URL })
+const QUERY_CONFIG = {
+  ...getNetworkConfig("calibnet", { queryDatabaseUrl: QUERY_URL }),
+  queryDatabaseMode: "strict" as const,
+}
 
 /** Set up a cursor pipeline that returns exactly the number of rows requested. */
 function mockCursorQuery(fields: Array<{ name: string }>, rows: unknown[][]) {
@@ -369,13 +374,16 @@ describe("query role check", () => {
     expect(queryRoleProblems(RESTRICTED)).toEqual([])
   })
 
-  test("relaxed queries keep the read-only transaction and configured schema", async () => {
-    mockQuery.mockReset()
-    mockCursorQuery([{ name: "id" }], [])
+  test("relaxed queries lock and check the referenced events before setting the query path", async () => {
+    mockQuery.mockReset().mockResolvedValue({ fields: [], rows: [], rowCount: 1 })
     const client = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode: "relaxed", queryViewsSchema: "events" })
-    await client.querySql("SELECT id FROM fp_deposit")
+    await client.querySql("WITH d AS (SELECT id FROM fp_deposit) SELECT * FROM d")
     expect(mockQuery).toHaveBeenNthCalledWith(1, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    expect(mockQuery).toHaveBeenNthCalledWith(3, expect.stringContaining("search_path"), ["events"])
+    expect(mockQuery).toHaveBeenNthCalledWith(3, 'LOCK TABLE "events"."fp_deposit" IN ACCESS SHARE MODE')
+    expect(mockQuery).toHaveBeenNthCalledWith(4, expect.stringContaining("trusted_views"), [
+      "events", null, "^data_v[0-9]+$", true, ["fp_deposit"],
+    ])
+    expect(mockQuery).toHaveBeenNthCalledWith(5, expect.stringContaining("search_path"), ["events"])
   })
 
   test("reports each privilege", () => {
@@ -402,10 +410,10 @@ describe("query role check", () => {
       "CREATEDB",
       "REPLICATION",
       "BYPASSRLS",
-      "CREATE on the database",
+      "owns the database or has CREATE on it",
       "TEMPORARY on the database",
       "member of pg_monitor, pg_read_server_files",
-      "CREATE on schema public",
+      "owns or has CREATE on schema public",
       "USAGE on schema data_v3, ponder_sync",
       "untrusted public views fp_deposit",
       "owns or can modify relations in data_v3, public",

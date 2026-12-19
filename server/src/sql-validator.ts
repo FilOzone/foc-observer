@@ -42,7 +42,7 @@ const ALLOWED_TABLES = new Set(Object.keys(TABLES))
  * Throws descriptive errors for any disallowed construct.
  * Returns metadata about the query for execution routing.
  */
-export function validateSql(sql: string): { isExplain: boolean; sql: string } {
+export function validateSql(sql: string): { isExplain: boolean; sql: string; tables: ReadonlySet<string> } {
   try {
     return validateSqlInput(sql)
   } catch (err) {
@@ -52,7 +52,7 @@ export function validateSql(sql: string): { isExplain: boolean; sql: string } {
   }
 }
 
-function validateSqlInput(sql: string): { isExplain: boolean; sql: string } {
+function validateSqlInput(sql: string) {
   if (!initialized) throw new Error("SQL parser not initialized. Call initParser() first.")
   if (sql.length > MAX_SQL_LENGTH) {
     throw new Error(`Query too long: ${sql.length} characters, limit is ${MAX_SQL_LENGTH}.`)
@@ -86,24 +86,22 @@ function validateSqlInput(sql: string): { isExplain: boolean; sql: string } {
   if (!stmt) throw new Error("Empty query.")
   const stmtType = Object.keys(stmt)[0]
 
+  const tables = new Set<string>()
   if (stmtType === "ExplainStmt") {
-    validateExplain(stmt.ExplainStmt as Record<string, unknown>)
-    return { isExplain: true, sql: cleaned }
-  }
-
-  if (stmtType !== "SelectStmt") {
+    validateExplain(stmt.ExplainStmt as Record<string, unknown>, tables)
+  } else if (stmtType === "SelectStmt") {
+    validateSelect(stmt.SelectStmt as Record<string, unknown>, new Set(), tables)
+  } else {
     throw new Error(`Only SELECT, WITH, and EXPLAIN queries are allowed. Got: ${stmtType.replace("Stmt", "").toUpperCase()}.`)
   }
-
-  validateSelect(stmt.SelectStmt as Record<string, unknown>, new Set())
-  return { isExplain: false, sql: cleaned }
+  return { isExplain: stmtType === "ExplainStmt", sql: cleaned, tables }
 }
 
 // ---------------------------------------------------------------------------
 // Statement validators
 // ---------------------------------------------------------------------------
 
-function validateExplain(node: Record<string, unknown>): void {
+function validateExplain(node: Record<string, unknown>, tables: Set<string>): void {
   const options = node.options as Array<{ DefElem: { defname: string } }> | undefined
   if (options) {
     for (const opt of options) {
@@ -118,7 +116,7 @@ function validateExplain(node: Record<string, unknown>): void {
   if (innerType !== "SelectStmt") {
     throw new Error("EXPLAIN is only allowed for SELECT queries.")
   }
-  validateSelect(query.SelectStmt as Record<string, unknown>, new Set())
+  validateSelect(query.SelectStmt as Record<string, unknown>, new Set(), tables)
 }
 
 /**
@@ -127,7 +125,7 @@ function validateExplain(node: Record<string, unknown>): void {
  * never leak into sibling subqueries, where the same name would resolve to a
  * real relation (pg_catalog is searched implicitly).
  */
-function validateSelect(node: Record<string, unknown>, visibleCtes: ReadonlySet<string>): void {
+function validateSelect(node: Record<string, unknown>, visibleCtes: ReadonlySet<string>, tables: Set<string>): void {
   // Reject SELECT INTO (creates a table)
   if (node.intoClause) {
     throw new Error("SELECT INTO is not allowed.")
@@ -159,7 +157,7 @@ function validateSelect(node: Record<string, unknown>, visibleCtes: ReadonlySet<
           }
 
           const { ctequery, ...cteRest } = cteExpr
-          walkNode(cteRest, cteNames)
+          walkNode(cteRest, cteNames, tables)
 
           const cteQuery = ctequery as Record<string, unknown> | undefined
           if (cteQuery) {
@@ -167,7 +165,7 @@ function validateSelect(node: Record<string, unknown>, visibleCtes: ReadonlySet<
             if (cteType !== "SelectStmt") {
               throw new Error("CTEs may only contain SELECT queries.")
             }
-            validateSelect(cteQuery.SelectStmt as Record<string, unknown>, cteNames)
+            validateSelect(cteQuery.SelectStmt as Record<string, unknown>, cteNames, tables)
           }
 
           const cteName = cteExpr.ctename as string | undefined
@@ -178,14 +176,14 @@ function validateSelect(node: Record<string, unknown>, visibleCtes: ReadonlySet<
   }
 
   // UNION / INTERSECT / EXCEPT: both sides see this SELECT's CTEs
-  if (node.larg) validateSelect(node.larg as Record<string, unknown>, cteNames)
-  if (node.rarg) validateSelect(node.rarg as Record<string, unknown>, cteNames)
+  if (node.larg) validateSelect(node.larg as Record<string, unknown>, cteNames, tables)
+  if (node.rarg) validateSelect(node.rarg as Record<string, unknown>, cteNames, tables)
 
   // Walk the remaining clauses. The WITH clause and set-operation branches were
   // validated above with their own scopes; walking them again would apply the
   // wrong scope and revisit every nested CTE body, doubling the work per level.
   const { withClause: _withClause, larg: _larg, rarg: _rarg, ...clauses } = node
-  walkNode(clauses, cteNames)
+  walkNode(clauses, cteNames, tables)
 }
 
 // ---------------------------------------------------------------------------
@@ -333,12 +331,12 @@ function validateTypeName(node: Record<string, unknown>): void {
   }
 }
 
-function walkNode(node: unknown, cteNames: ReadonlySet<string>): void {
+function walkNode(node: unknown, cteNames: ReadonlySet<string>, tables: Set<string>): void {
   if (node === null || node === undefined) return
   if (typeof node !== "object") return
 
   if (Array.isArray(node)) {
-    for (const item of node) walkNode(item, cteNames)
+    for (const item of node) walkNode(item, cteNames, tables)
     return
   }
 
@@ -373,17 +371,17 @@ function walkNode(node: unknown, cteNames: ReadonlySet<string>): void {
       if (key === "FuncCall") {
         validateFuncCall(value as Record<string, unknown>)
       } else if (key === "RangeVar") {
-        validateTableRef(value as Record<string, unknown>, cteNames)
+        validateTableRef(value as Record<string, unknown>, cteNames, tables)
       } else if (key === "TypeName") {
         validateTypeName(value as Record<string, unknown>)
       } else if (key === "SelectStmt") {
         // Nested select: validate fully (inherits CTE names from parent scope)
-        validateSelect(value as Record<string, unknown>, cteNames)
+        validateSelect(value as Record<string, unknown>, cteNames, tables)
         continue // validateSelect already walks children
       }
     }
 
-    walkNode(value, cteNames)
+    walkNode(value, cteNames, tables)
   }
 }
 
@@ -418,15 +416,12 @@ function validateFuncCall(node: Record<string, unknown>): void {
     throw new Error(`Function ${name}() is not allowed.`)
   }
 }
-function validateTableRef(node: Record<string, unknown>, cteNames: ReadonlySet<string>): void {
+function validateTableRef(node: Record<string, unknown>, cteNames: ReadonlySet<string>, tables: Set<string>): void {
   const relname = node.relname as string | undefined
   if (!relname) return
 
   const schemaname = node.schemaname as string | undefined
 
-  // Schema-qualified table references are always rejected.
-  // Our event tables are all in the public schema and don't need qualification.
-  // This blocks information_schema.*, pg_catalog.*, and any other schema access.
   if (schemaname) {
     throw new Error(`Schema-qualified table access is not allowed: ${schemaname}.${relname}. Query tables directly by name.`)
   }
@@ -434,8 +429,10 @@ function validateTableRef(node: Record<string, unknown>, cteNames: ReadonlySet<s
   // CTE references appear as RangeVar with the CTE name -- allow them
   if (cteNames.has(relname)) return
 
-  // Allow known event tables from our schema
-  if (ALLOWED_TABLES.has(relname)) return
+  if (ALLOWED_TABLES.has(relname)) {
+    tables.add(relname)
+    return
+  }
 
   // Reject everything else. This catches system views (pg_roles, pg_user, etc.),
   // Ponder internal tables, and any future tables that aren't in our schema.

@@ -24,7 +24,7 @@ const UNSAFE_ROLES: Array<[role: string, grant: string, problem: string]> = [
   ["zz_sequence_usage", "GRANT USAGE ON SEQUENCE data_v1.ids TO zz_sequence_usage", "owns or can modify relations in data_v1"],
   ["zz_temporary", "GRANT TEMPORARY ON DATABASE :db TO zz_temporary", "TEMPORARY on the database"],
   ["zz_schema_usage", "GRANT USAGE ON SCHEMA data_v1 TO zz_schema_usage", "USAGE on schema data_v1"],
-  ["zz_public_create", "GRANT CREATE ON SCHEMA public TO zz_public_create", "CREATE on schema public"],
+  ["zz_public_create", "GRANT CREATE ON SCHEMA public TO zz_public_create", "owns or has CREATE on schema public"],
   ["zz_member", "GRANT pg_monitor TO zz_member", "member of pg_monitor"],
   ["zz_table_select", "GRANT SELECT ON public.ponder_bookkeeping TO zz_table_select", "can read relations public.ponder_bookkeeping:r"],
   ["zz_column_select", "GRANT SELECT (id) ON public.ponder_bookkeeping TO zz_column_select", "can read relations public.ponder_bookkeeping:r"],
@@ -148,7 +148,10 @@ function urlForDatabase(db: string): string {
 }
 
 async function checkAs(url: string) {
-  const client = new PonderClient(getNetworkConfig("calibnet", { queryDatabaseUrl: url }))
+  const client = new PonderClient({
+    ...getNetworkConfig("calibnet", { queryDatabaseUrl: url }),
+    queryDatabaseMode: "strict",
+  })
   try {
     return await client.checkQueryRole()
   } finally {
@@ -299,6 +302,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       await initParser()
       client = new PonderClient({
         ...getNetworkConfig("mainnet", { queryDatabaseUrl: urlAs(QUERY_ROLE) }),
+        queryDatabaseMode: "strict",
         queryViewsSchema: "foc-observer",
         querySourceSchemaPattern: "^observer_tables_v[0-9]+$",
       })
@@ -391,6 +395,9 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
         expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
         expect(await client.isReady()).toBe(false)
         expect(await relaxed.isReady()).toBe(false)
+        await expect(relaxed.querySql("SELECT id FROM fp_deposit")).rejects.toThrow("Event views unavailable")
+        expect(await relaxed.describeTable("fp_deposit")).toEqual([])
+        expect((await relaxed.querySql("SELECT id FROM fp_rail_created")).rowCount).toBe(0)
         await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit')
         expect(await client.isReady()).toBe(true)
         await admin.query('CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint')
@@ -436,6 +443,44 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       }
     })
 
+    test("URL startup options cannot change the search path for view verification", async () => {
+      const url = new URL(urlAs(QUERY_ROLE))
+      url.searchParams.set("options", "-c timezone=UTC -c search_path=observer_tables_v1")
+      const other = new PonderClient({ ...relaxed.network, queryDatabaseUrl: url.toString() })
+      await admin.query(`GRANT USAGE ON SCHEMA observer_tables_v1 TO ${QUERY_ROLE}`)
+      try {
+        expect((await other.checkQueryRole()).problems).toEqual([])
+        expect((await other.querySql("SELECT id FROM fp_deposit")).rowCount).toBe(1)
+      } finally {
+        await other.close()
+        await admin.query(`REVOKE USAGE ON SCHEMA observer_tables_v1 FROM ${QUERY_ROLE}`)
+      }
+    })
+
+    test("relaxed queries and discovery follow only trusted views across a replacement", async () => {
+      const sql = "SELECT id FROM fp_deposit"
+      expect((await relaxed.querySql(sql)).rowCount).toBe(1)
+      await admin.query(`
+        GRANT pg_read_all_data TO ${QUERY_ROLE} WITH INHERIT TRUE;
+        ALTER VIEW "foc-observer".fp_deposit RENAME TO saved_deposit;
+        CREATE TABLE "foc-observer".fp_deposit (id text);
+      `)
+      try {
+        await expect(relaxed.querySql(sql)).rejects.toThrow("Event views unavailable")
+        await expect(relaxed.querySql("EXPLAIN " + sql)).rejects.toThrow("Event views unavailable")
+        await expect(relaxed.queryInternal(sql)).rejects.toThrow("Event views unavailable")
+        expect(await relaxed.describeTable("fp_deposit")).toEqual([])
+        expect(await relaxed.listTables()).toEqual([])
+      } finally {
+        await admin.query(`
+          DROP TABLE "foc-observer".fp_deposit;
+          ALTER VIEW "foc-observer".saved_deposit RENAME TO fp_deposit;
+          REVOKE pg_read_all_data FROM ${QUERY_ROLE};
+        `)
+      }
+      expect((await relaxed.querySql(sql)).rowCount).toBe(1)
+    })
+
     test("relaxed mode accepts direct grants and PUBLIC defaults on a primary", async () => {
       const db = pg.escapeIdentifier((await admin.query("SELECT current_database() AS db")).rows[0].db)
       await admin.query(`GRANT TEMP ON DATABASE ${db} TO PUBLIC; GRANT USAGE ON SCHEMA public TO PUBLIC`)
@@ -456,7 +501,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       ["UPDATE (id) ON ozone.fp_deposit", "", "owns or can modify relations in ozone"],
       ["USAGE ON SEQUENCE data_v1.ids", "", "owns or can modify relations in data_v1"],
       ["MAINTAIN ON data_v1.fp_deposit", "", "owns or can modify relations in data_v1"],
-      ["CREATE ON SCHEMA ozone", "", "CREATE on schema ozone"],
+      ["CREATE ON SCHEMA ozone", "", "owns or has CREATE on schema ozone"],
     ])("relaxed mode rejects %s %s", async (grant, options, problem) => {
       await admin.query(`GRANT ${grant} TO ${QUERY_ROLE} ${options}`)
       try {
