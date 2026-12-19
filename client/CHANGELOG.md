@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0](https://github.com/FilOzone/foc-observer/compare/foc-observer-v1.1.1...foc-observer-v1.2.0) (2026-12-19)
+
+
+### Features
+
+* **client:** support custom HTTP headers for the CLI and MCP proxy ([#200](https://github.com/FilOzone/foc-observer/issues/200)) ([4ca08d9](https://github.com/FilOzone/foc-observer/commit/4ca08d9e44dcad21d158a38e512556842e37b921))
+
+
+### Chores
+
+* **server:** retire unsupported DealBot failure summaries ([#202](https://github.com/FilOzone/foc-observer/issues/202)) ([b23e8b8](https://github.com/FilOzone/foc-observer/commit/b23e8b8043fff0fa2c06ed23634646ba6438b493)), closes [#201](https://github.com/FilOzone/foc-observer/issues/201)
+
 ## [1.1.1](https://github.com/FilOzone/foc-observer/compare/foc-observer-v1.1.0...foc-observer-v1.1.1) (2026-11-30)
 
 
