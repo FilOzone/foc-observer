@@ -395,9 +395,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
         expect((await client.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
         expect(await client.isReady()).toBe(false)
         expect(await relaxed.isReady()).toBe(false)
-        await expect(relaxed.querySql("SELECT id FROM fp_deposit")).rejects.toThrow("Event views unavailable")
-        expect(await relaxed.describeTable("fp_deposit")).toEqual([])
-        expect((await relaxed.querySql("SELECT id FROM fp_rail_created")).rowCount).toBe(0)
+        expect((await relaxed.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
         await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v2.fp_deposit')
         expect(await client.isReady()).toBe(true)
         await admin.query('CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v1._ponder_checkpoint')
@@ -405,8 +403,10 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
         await admin.query('CREATE OR REPLACE VIEW "foc-observer"._ponder_checkpoint AS SELECT * FROM observer_tables_v2._ponder_checkpoint')
         expect(await client.isReady()).toBe(true)
         await admin.query(`GRANT SELECT ON "foc-observer"._ponder_meta TO ${QUERY_ROLE}`)
-        expect((await client.checkQueryRole()).problems).toContain("untrusted foc-observer views _ponder_meta")
+        expect((await client.checkQueryRole()).problems).toEqual(["can read relations foc-observer._ponder_meta:v"])
         expect(await client.isReady()).toBe(false)
+        expect(await relaxed.isReady()).toBe(true)
+        expect(await relaxed.describeTable("_ponder_meta")).toEqual([])
         await admin.query(`REVOKE SELECT ON "foc-observer"._ponder_meta FROM ${QUERY_ROLE}`)
         await admin.query('DROP VIEW "foc-observer".fp_deposit')
         expect(await client.isReady()).toBe(false)
@@ -443,7 +443,7 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       }
     })
 
-    test("URL startup options cannot change the search path for view verification", async () => {
+    test("verifies direct projections when the connection search path includes the source schema", async () => {
       const url = new URL(urlAs(QUERY_ROLE))
       url.searchParams.set("options", "-c timezone=UTC -c search_path=observer_tables_v1")
       const other = new PonderClient({ ...relaxed.network, queryDatabaseUrl: url.toString() })
@@ -451,24 +451,23 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       try {
         expect((await other.checkQueryRole()).problems).toEqual([])
         expect((await other.querySql("SELECT id FROM fp_deposit")).rowCount).toBe(1)
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit WHERE id IS NOT NULL')
+        expect((await other.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
       } finally {
         await other.close()
+        await admin.query('CREATE OR REPLACE VIEW "foc-observer".fp_deposit AS SELECT * FROM observer_tables_v1.fp_deposit')
         await admin.query(`REVOKE USAGE ON SCHEMA observer_tables_v1 FROM ${QUERY_ROLE}`)
       }
     })
 
-    test("relaxed queries and discovery follow only trusted views across a replacement", async () => {
-      const sql = "SELECT id FROM fp_deposit"
-      expect((await relaxed.querySql(sql)).rowCount).toBe(1)
+    test("role checks and discovery exclude a table occupying an event view name", async () => {
       await admin.query(`
         GRANT pg_read_all_data TO ${QUERY_ROLE} WITH INHERIT TRUE;
         ALTER VIEW "foc-observer".fp_deposit RENAME TO saved_deposit;
         CREATE TABLE "foc-observer".fp_deposit (id text);
       `)
       try {
-        await expect(relaxed.querySql(sql)).rejects.toThrow("Event views unavailable")
-        await expect(relaxed.querySql("EXPLAIN " + sql)).rejects.toThrow("Event views unavailable")
-        await expect(relaxed.queryInternal(sql)).rejects.toThrow("Event views unavailable")
+        expect((await relaxed.checkQueryRole()).problems).toEqual(["untrusted foc-observer views fp_deposit"])
         expect(await relaxed.describeTable("fp_deposit")).toEqual([])
         expect(await relaxed.listTables()).toEqual([])
       } finally {
@@ -478,7 +477,6 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
           REVOKE pg_read_all_data FROM ${QUERY_ROLE};
         `)
       }
-      expect((await relaxed.querySql(sql)).rowCount).toBe(1)
     })
 
     test("relaxed mode accepts direct grants and PUBLIC defaults on a primary", async () => {
@@ -531,8 +529,10 @@ describe.skipIf(!ADMIN_URL)("checkQueryRole against Postgres", () => {
       await admin.query(`REVOKE USAGE ON SCHEMA "foc-observer" FROM ${QUERY_ROLE}`)
       try {
         expect((await client.checkQueryRole()).problems).toEqual(["cannot use schema foc-observer"])
+        await admin.query(`GRANT SELECT ON "foc-observer"._ponder_checkpoint TO ${QUERY_ROLE}`)
+        expect((await client.checkQueryRole()).problems).toContain("can read relations foc-observer._ponder_checkpoint:v")
       } finally {
-        await admin.query(`GRANT USAGE ON SCHEMA "foc-observer" TO ${QUERY_ROLE}`)
+        await admin.query(`REVOKE SELECT ON "foc-observer"._ponder_checkpoint FROM ${QUERY_ROLE}; GRANT USAGE ON SCHEMA "foc-observer" TO ${QUERY_ROLE}`)
       }
     })
 

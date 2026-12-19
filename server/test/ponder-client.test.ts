@@ -18,11 +18,9 @@ const mockQuery = vi.fn()
 const mockRelease = vi.fn()
 const poolConnectionStrings: string[] = []
 
-vi.mock("pg", async (importOriginal) => {
-  const { default: pg } = await importOriginal<typeof import("pg")>()
+vi.mock("pg", () => {
   return {
     default: {
-      escapeIdentifier: pg.escapeIdentifier,
       Pool: class MockPool extends EventEmitter {
         constructor(options: { connectionString: string }) {
           super()
@@ -111,6 +109,20 @@ describe("PonderClient.querySql", () => {
       rowMode: "array",
     }))
     expect(mockRelease).toHaveBeenCalled()
+  })
+
+  test.each(["strict", "relaxed"] as const)("%s executes event queries without publication checks", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode, queryViewsSchema: "events" })
+    mockCursorQuery([{ name: "id" }], [])
+    await reader.querySql("WITH d AS (SELECT id FROM fp_deposit) SELECT id FROM d JOIN tx_meta USING (id)")
+    expect(mockQuery.mock.calls).toEqual([
+      ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"],
+      ["SET LOCAL transaction_timeout = '60s'"],
+      [expect.stringContaining("search_path"), ["events"]],
+      [expect.stringContaining("DECLARE _foc_cursor")],
+      [expect.objectContaining({ text: expect.stringMatching(/^FETCH /) })],
+      ["ROLLBACK"],
+    ])
   })
 
   test("keeps cursor wrapper syntax after a trailing line comment", async () => {
@@ -262,7 +274,8 @@ describe("PonderClient.querySql", () => {
     expect(result.rows).toEqual([{ same: 2, "x; DROP TABLE": 3 }])
   })
 
-  test("EXPLAIN uses direct execution, not cursor", async () => {
+  test.each(["strict", "relaxed"] as const)("%s executes EXPLAIN directly", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode })
     mockQuery
       .mockResolvedValueOnce({}) // BEGIN
       .mockResolvedValueOnce({}) // SET transaction timeout
@@ -273,11 +286,10 @@ describe("PonderClient.querySql", () => {
       })
       .mockResolvedValueOnce({}) // COMMIT
 
-    const result = await client.querySql("EXPLAIN SELECT * FROM fp_deposit")
+    const result = await reader.querySql("EXPLAIN SELECT * FROM fp_deposit")
 
     expect(result.columns).toEqual(["QUERY PLAN"])
     expect(result.rows).toHaveLength(1)
-    // Should NOT have DECLARE/FETCH/CLOSE calls
     expect(mockQuery).toHaveBeenCalledTimes(5)
     expect(mockQuery).toHaveBeenNthCalledWith(4, { text: "EXPLAIN SELECT * FROM fp_deposit", rowMode: "array" })
   })
@@ -325,7 +337,8 @@ describe("PonderClient.queryInternal", () => {
     client = new PonderClient(QUERY_CONFIG)
   })
 
-  test("binds params inside a read-only transaction", async () => {
+  test.each(["strict", "relaxed"] as const)("%s binds params inside a read-only transaction", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode })
     mockQuery
       .mockResolvedValueOnce({}) // BEGIN
       .mockResolvedValueOnce({}) // SET
@@ -333,8 +346,9 @@ describe("PonderClient.queryInternal", () => {
       .mockResolvedValueOnce({}) // COMMIT
 
     const sql = "SELECT set_id FROM pdp_data_set_created WHERE set_id = $1"
-    const result = await client.queryInternal(sql, ["42"])
+    const result = await reader.queryInternal(sql, ["42"])
 
+    expect(mockQuery).toHaveBeenCalledTimes(4)
     expect(mockQuery).toHaveBeenNthCalledWith(1, "BEGIN TRANSACTION READ ONLY")
     expect(mockQuery).toHaveBeenNthCalledWith(3, sql, ["42"])
     expect(result.rows).toEqual([{ set_id: "42" }])
@@ -372,18 +386,6 @@ describe("query role check", () => {
 
   test("the provisioned role has no problems", () => {
     expect(queryRoleProblems(RESTRICTED)).toEqual([])
-  })
-
-  test("relaxed queries lock and check the referenced events before setting the query path", async () => {
-    mockQuery.mockReset().mockResolvedValue({ fields: [], rows: [], rowCount: 1 })
-    const client = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode: "relaxed", queryViewsSchema: "events" })
-    await client.querySql("WITH d AS (SELECT id FROM fp_deposit) SELECT * FROM d")
-    expect(mockQuery).toHaveBeenNthCalledWith(1, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    expect(mockQuery).toHaveBeenNthCalledWith(3, 'LOCK TABLE "events"."fp_deposit" IN ACCESS SHARE MODE')
-    expect(mockQuery).toHaveBeenNthCalledWith(4, expect.stringContaining("trusted_views"), [
-      "events", null, "^data_v[0-9]+$", true, ["fp_deposit"],
-    ])
-    expect(mockQuery).toHaveBeenNthCalledWith(5, expect.stringContaining("search_path"), ["events"])
   })
 
   test("reports each privilege", () => {
@@ -453,7 +455,7 @@ describe("query role check", () => {
     })
     expect(mockQuery).toHaveBeenCalledWith(
       expect.stringContaining("WHERE r.rolname = current_user"),
-      ["public", "ponder", "^data_v[0-9]+$", false, expect.arrayContaining(["fp_deposit"])],
+      ["public", "ponder", "^data_v[0-9]+$", expect.arrayContaining(["fp_deposit"]), false],
     )
   })
 })

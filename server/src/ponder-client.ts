@@ -71,7 +71,7 @@ export interface QueryRoleAttributes {
   db_create: boolean
   unexpected_temp: boolean
   unsafe_memberships: string[]
-  /** Schemas where the role can create objects. */
+  /** Schemas the role owns or can create objects in. */
   create_schemas: string[]
   /** Whether the configured views schema exists and can be used by the role. */
   views_schema_usage: boolean
@@ -80,7 +80,7 @@ export interface QueryRoleAttributes {
   /** Extra schema and relation reads outside the strict allow-list. */
   usage_schemas: string[]
   extra_relations: string[]
-  /** Published views with full table-level SELECT, excluding partial column grants. */
+  /** Verified event views with full table-level SELECT. */
   selectable_views: string[]
   /** Readable views that the indexer did not publish as direct projections. */
   invalid_views: string[]
@@ -89,14 +89,16 @@ export interface QueryRoleAttributes {
 }
 
 const EVENT_TABLES = Object.keys(TABLES)
-const PUBLICATION_SQL = `
-  WITH app_schemas AS (
-    SELECT oid, nspname, nspowner FROM pg_namespace
-    WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
-  ),
-  expected_owner AS (
+const READABLE_VIEWS_SQL = `
+  SELECT c.oid, c.relname AS name
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($2::name[])
+    AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')`
+
+const QUERY_ROLE_SQL = `
+  WITH expected_owner AS (
     SELECT CASE WHEN $2::name IS NULL
-      THEN (SELECT nspowner FROM app_schemas WHERE nspname = $1)
+      THEN (SELECT nspowner FROM pg_namespace WHERE nspname = $1)
       ELSE (SELECT oid FROM pg_roles WHERE rolname = $2::name)
     END AS oid
   ),
@@ -113,15 +115,11 @@ const PUBLICATION_SQL = `
        HAVING count(DISTINCT d.refobjid) = 1) AS source_oid
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    -- Broader reads can include unrelated views. Check every event name, even if a table occupies it.
-    WHERE n.nspname = $1 AND CASE WHEN $4::boolean
-      THEN c.relname = ANY($5::name[]) OR c.relname = '_ponder_checkpoint'
-      ELSE c.relkind = 'v' END
+    WHERE n.nspname = $1 AND (c.relname = ANY($4::name[]) OR c.relname = '_ponder_checkpoint')
   ),
   -- Read checkpoint dependencies from the catalogs, without SELECT on its contents.
   trusted_views AS (
-    SELECT v.oid, v.relname, v.selectable, t.relnamespace AS source_schema,
-      GREATEST(t.reltuples, 0)::bigint AS row_estimate
+    SELECT v.oid, v.relname, v.selectable, t.relnamespace AS source_schema
     FROM publication v
     JOIN pg_class t ON t.oid = v.source_oid
     JOIN pg_namespace n ON n.oid = t.relnamespace
@@ -129,9 +127,9 @@ const PUBLICATION_SQL = `
       AND v.relowner = (SELECT oid FROM expected_owner)
       AND n.nspname ~ $3::text
       AND t.relkind IN ('r', 'p') AND t.relname = v.relname AND t.relowner = v.relowner
+      -- regclass and pg_get_viewdef omit the schema when the source table is visible.
       AND btrim(regexp_replace(pg_get_viewdef(v.oid, true), '\\s+', ' ', 'g')) = (
-        SELECT format('SELECT %s FROM %I.%I;', string_agg(format('%I', attname), ', ' ORDER BY attnum),
-                      n.nspname, t.relname)
+        SELECT format('SELECT %s FROM %s;', string_agg(format('%I', attname), ', ' ORDER BY attnum), t.oid::regclass)
         FROM pg_attribute WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped
       )
   ),
@@ -139,23 +137,21 @@ const PUBLICATION_SQL = `
     SELECT source.* FROM trusted_views source
     JOIN trusted_views checkpoint ON checkpoint.source_schema = source.source_schema
     WHERE checkpoint.relname = '_ponder_checkpoint'
-  )`
-
-const READABLE_VIEWS_SQL = `${PUBLICATION_SQL}
-  SELECT relname::text AS name, row_estimate FROM current_views
-  WHERE selectable AND relname = ANY($5::name[])`
-
-const QUERY_ROLE_SQL = `${PUBLICATION_SQL}
+  ),
+  app_schemas AS (
+    SELECT oid, nspname FROM pg_namespace
+    WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'
+  )
   SELECT session_user::text AS login, r.rolname::text AS role, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
     (SELECT oid IS NOT NULL FROM expected_owner) AS owner_exists,
     has_database_privilege(current_database(), 'CREATE') OR pg_has_role('pg_database_owner', 'USAGE') AS db_create,
     has_database_privilege(current_database(), 'TEMPORARY') AND
-      (NOT $4 OR NOT has_database_privilege('public', current_database(), 'TEMPORARY')) AS unexpected_temp,
+      (NOT $5::boolean OR NOT has_database_privilege('public', current_database(), 'TEMPORARY')) AS unexpected_temp,
     ARRAY(
       -- Allow only an inherited data reader that grants no further roles or administration.
       SELECT g.rolname::text FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
       WHERE m.member = r.oid AND NOT (
-        $4 AND g.rolname = 'pg_read_all_data' AND m.inherit_option AND NOT m.admin_option
+        $5 AND g.rolname = 'pg_read_all_data' AND m.inherit_option AND NOT m.admin_option
         AND NOT EXISTS (SELECT FROM pg_auth_members parent WHERE parent.member = g.oid)
       )
       ORDER BY 1
@@ -166,22 +162,20 @@ const QUERY_ROLE_SQL = `${PUBLICATION_SQL}
     ) AS create_schemas,
     EXISTS (SELECT 1 FROM app_schemas WHERE nspname = $1 AND has_schema_privilege(oid, 'USAGE')) AS views_schema_usage,
     ARRAY(
-      SELECT nspname::text FROM app_schemas WHERE NOT $4 AND nspname <> $1 AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
+      SELECT nspname::text FROM app_schemas WHERE NOT $5 AND nspname <> $1 AND has_schema_privilege(oid, 'USAGE') ORDER BY 1
     ) AS usage_schemas,
     ARRAY(
       SELECT s.nspname::text || '.' || c.relname::text || ':' || c.relkind::text
       FROM pg_class c
       JOIN app_schemas s ON s.oid = c.relnamespace
-      WHERE NOT $4 AND has_schema_privilege(s.oid, 'USAGE')
-        AND NOT (s.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($5::name[]))
+      WHERE NOT $5 AND (s.nspname = $1 OR has_schema_privilege(s.oid, 'USAGE'))
+        AND NOT (s.nspname = $1 AND c.relkind = 'v' AND c.relname = ANY($4::name[]))
         AND ((c.relkind IN ('r', 'v', 'm', 'p', 'f')
           AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT')))
         OR (c.relkind = 'S' AND has_sequence_privilege(c.oid, 'SELECT')))
       ORDER BY 1
     ) AS extra_relations,
-    ARRAY(
-      SELECT relname::text FROM publication WHERE relkind = 'v' AND selectable
-    ) AS selectable_views,
+    ARRAY(SELECT relname::text FROM current_views WHERE selectable AND relname = ANY($4::name[])) AS selectable_views,
     ARRAY(
       SELECT v.relname::text FROM publication v
       WHERE (v.selectable OR v.column_readable) AND NOT EXISTS (SELECT FROM current_views WHERE oid = v.oid)
@@ -360,10 +354,6 @@ export class PonderClient {
       max: POOL_SIZE,
       connectionTimeoutMillis: 2_000,
       statement_timeout: 30_000,
-      // pg_get_viewdef must qualify the backing schema regardless of URL startup options.
-      onConnect: async client => {
-        await client.query("SET search_path = pg_catalog; SET default_transaction_read_only = on")
-      },
       ...(network.queryDatabaseMode === "relaxed" && {
         lock_timeout: 5_000,
         idle_in_transaction_session_timeout: 30_000,
@@ -376,13 +366,10 @@ export class PonderClient {
     this.queryPool.on("error", error => logBackendError("postgres", "idle_connection", error, network.name))
   }
 
-  private viewParams(tables: string[], scoped = true) {
-    return [this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern, scoped, tables]
-  }
-
   private async inspectRole(db: pg.Pool | pg.PoolClient) {
-    const params = this.viewParams(EVENT_TABLES, this.network.queryDatabaseMode === "relaxed")
-    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, params)
+    const { rows } = await db.query<QueryRoleAttributes>(QUERY_ROLE_SQL, [
+      this.viewsSchema, this.indexerOwner, this.sourceSchemaPattern, EVENT_TABLES, this.network.queryDatabaseMode === "relaxed",
+    ])
     const attrs = rows[0]
     if (!attrs) throw new Error("The query role is missing from pg_roles.")
     const problems = this.network.queryIndexerOwner && !attrs.owner_exists
@@ -402,30 +389,17 @@ export class PonderClient {
 
   static readonly MAX_ROWS = MAX_ROWS
 
-  private async prepareQuery(client: pg.PoolClient, references: ReadonlySet<string>) {
-    if (this.network.queryDatabaseMode === "relaxed" && references.size) {
-      // Use manifest identifiers in a stable order. Lock before the first SELECT takes a
-      // snapshot so a publisher cannot replace a checked view before the query uses it.
-      const tables = EVENT_TABLES.filter(name => references.has(name))
-      const targets = tables.map(name => `${pg.escapeIdentifier(this.viewsSchema)}.${pg.escapeIdentifier(name)}`)
-      await client.query(`LOCK TABLE ${targets.join(", ")} IN ACCESS SHARE MODE`)
-      const views = await client.query(READABLE_VIEWS_SQL, this.viewParams(tables))
-      if (views.rowCount !== references.size) throw new ServiceUnavailableError("Event views unavailable. Retry later.")
-    }
-    await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
-  }
-
   /**
    * Server-side query. Passes the same validator as caller SQL; values travel as
    * bound parameters ($1, $2, ...), never as query text. Unlike querySql there is
    * no row cap.
    */
   async queryInternal(rawSql: string, params: ReadonlyArray<string | number | null> = []): Promise<SqlResult> {
-    const { sql, tables } = validateSql(rawSql)
+    const { sql } = validateSql(rawSql)
     const client = await this.acquire()
     try {
       await client.query("BEGIN TRANSACTION READ ONLY")
-      await this.prepareQuery(client, tables)
+      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
       const result = await client.query(sql, [...params])
       await client.query("COMMIT")
       const columns = result.fields.map((f) => f.name)
@@ -458,7 +432,7 @@ export class PonderClient {
   private async queryMetadata(sql: string, tables: string[]): Promise<pg.QueryResult> {
     const client = await this.acquire()
     try {
-      return await client.query(sql, this.viewParams(tables))
+      return await client.query(sql, [this.viewsSchema, tables])
     } finally {
       client.release()
     }
@@ -471,13 +445,13 @@ export class PonderClient {
       delete metrics.limitHit
     }
     // sql is normalized (trailing semicolons stripped) for the cursor wrapper.
-    const { isExplain, sql, tables } = validateSql(rawSql)
+    const { isExplain, sql } = validateSql(rawSql)
     const client = await this.acquire()
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
       // Limit multi-fetch transactions, but let a single slow statement cancel first.
       await client.query("SET LOCAL transaction_timeout = '60s'")
-      await this.prepareQuery(client, tables)
+      await client.query(QUERY_SEARCH_PATH_SQL, [this.viewsSchema])
 
       if (isExplain) {
         // EXPLAIN is a utility statement and PostgreSQL cannot declare a cursor
@@ -560,7 +534,16 @@ export class PonderClient {
   }
 
   async listTables(): Promise<TableInfo[]> {
-    const result = await this.queryMetadata(`${READABLE_VIEWS_SQL} ORDER BY name`, EVENT_TABLES)
+    // The planner tracks row estimates on the backing tables.
+    const result = await this.queryMetadata(`
+      SELECT v.name, MAX(GREATEST(t.reltuples, 0))::bigint AS row_estimate
+      FROM (${READABLE_VIEWS_SQL}) v
+      LEFT JOIN pg_rewrite rw ON rw.ev_class = v.oid AND rw.rulename = '_RETURN'
+      LEFT JOIN pg_depend d ON d.objid = rw.oid AND d.classid = 'pg_rewrite'::regclass
+        AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
+      LEFT JOIN pg_class t ON t.oid = d.refobjid AND t.relkind IN ('r', 'p')
+      GROUP BY v.name ORDER BY v.name
+    `, EVENT_TABLES)
     const tables: TableInfo[] = []
     for (const row of result.rows as Record<string, unknown>[]) {
       const name = row.name as string

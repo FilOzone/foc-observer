@@ -85,7 +85,6 @@ async function activeFromProvider(network: NetworkName, address: string): Promis
 
 describe.skipIf(!DATABASE_URL)("ProvingClient active datasets against Postgres", () => {
   beforeAll(async () => {
-    vi.stubEnv("FOC_DB_MODE", "strict")
     await initParser()
     admin = new pg.Client({ connectionString: DATABASE_URL })
     await admin.connect()
@@ -109,7 +108,6 @@ describe.skipIf(!DATABASE_URL)("ProvingClient active datasets against Postgres",
   })
 
   afterAll(async () => {
-    vi.unstubAllEnvs()
     await fixture?.end()
     if (fixtureCreated && fixtureDatabase) await admin?.query(`DROP DATABASE ${pg.escapeIdentifier(fixtureDatabase)}`)
     await admin?.end()

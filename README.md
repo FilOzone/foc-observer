@@ -116,7 +116,7 @@ A deployment serves an unauthenticated public API: anyone who can reach it can r
 **Layers.**
 
 1. **SQL validator** (`server/src/sql-validator.ts`). Parses each query with the Postgres parser and accepts only allow-listed statements, syntax, functions, types and tables. The server's own queries pass through it too, with caller values bound as parameters.
-2. **Database role** `foc_observer_query`. With the default `strict` policy, Compose grants `SELECT` on the published views in `public` by name from `postgres/bootstrap.sql`. External deployments can opt into [`relaxed`](server/README.md#database-role-checks) for broader database reads. Both policies check the role at startup and readiness, run event queries in read-only transactions and use the same SQL allow-list.
+2. **Database role** `foc_observer_query`. With the default `strict` policy, Compose grants `SELECT` on the published views in `public` by name from `postgres/bootstrap.sql`. External deployments can opt into [`relaxed`](server/README.md#configuration) for broader database reads. Both policies check the role at startup and readiness, run event queries in read-only transactions and use the same SQL allow-list.
 
 ### Deployment requirements
 
@@ -210,7 +210,7 @@ All configuration is via `.env`; `.env.example` is the template.
 | `CALIBNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 | `MAINNET_DATA_SCHEMA` | No | Active Ponder data schema (default `data_v1`); bump on reindex |
 
-Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and/or `FOC_MAINNET_QUERY_DATABASE_URL` for the networks served by `FOC_ENABLED_NETWORKS`. Each connection must use the `foc_observer_query` role. See the [database role checks](server/README.md#database-role-checks) and [readiness endpoint](server/README.md#readiness).
+Outside Compose, set `FOC_CALIBNET_QUERY_DATABASE_URL` and/or `FOC_MAINNET_QUERY_DATABASE_URL` for the networks served by `FOC_ENABLED_NETWORKS`. Each connection must use the `foc_observer_query` role. See the [database settings](server/README.md#configuration) and [readiness endpoint](server/README.md#readiness).
 
 **Remote RPC (e.g. Glif):** set `CALIBNET_RPC_URL` and `MAINNET_RPC_URL`, and start without `lotus-proxy`:
 

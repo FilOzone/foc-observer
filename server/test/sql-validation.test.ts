@@ -17,15 +17,6 @@ describe("SQL validation (libpg-query AST allow-list)", () => {
     expect(() => validateSql("select count(*) from fp_deposit")).not.toThrow()
   })
 
-  test("collects event references once across EXPLAIN, CTE scopes and set operations", () => {
-    const { tables } = validateSql(`
-      EXPLAIN WITH fp_deposit AS (SELECT id FROM fp_rail_created)
-      SELECT id FROM fp_deposit WHERE id IN (SELECT id FROM tx_meta)
-      UNION ALL SELECT id FROM fp_rail_created
-    `)
-    expect(tables).toEqual(new Set(["fp_rail_created", "tx_meta"]))
-  })
-
   test("allows WITH (CTE)", () => {
     expect(() => validateSql("WITH x AS (SELECT 1) SELECT * FROM x")).not.toThrow()
   })
