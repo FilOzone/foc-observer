@@ -5,7 +5,7 @@
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { parseApiHeaders } from "./api-headers.js"
 import { VERSION } from "./version.js"
 
@@ -18,14 +18,14 @@ export function configureMcp(apiUrl: string | undefined, headers: string[]): voi
 }
 
 async function fetchThroughGateway(url: URL | string, init?: RequestInit): Promise<Response> {
-  // Let the SDK check redirect destinations before forwarding custom headers.
   const response = await fetch(url, { ...init, redirect: "manual" })
-  if (response.status === 401 || response.status === 403) {
-    // The SDK includes HTTP error bodies in diagnostics. Gateways can echo credentials.
-    await response.body?.cancel().catch(() => {})
-    throw new StreamableHTTPError(response.status, `Access denied (HTTP ${response.status})`)
-  }
-  return response
+  if (response.ok) return response
+
+  // The SDK can include the body or status text in errors. Both can echo credentials.
+  await response.body?.cancel().catch(() => {})
+  const { status, headers } = response
+  const statusText = `HTTP ${status}`
+  return new Response(status >= 400 ? statusText : null, { status, statusText, headers })
 }
 
 export async function createMcpClient(mcpUrl?: string, name = "foc-observer-cli"): Promise<Client> {
@@ -35,9 +35,8 @@ export async function createMcpClient(mcpUrl?: string, name = "foc-observer-cli"
   if (!url) throw new Error("FOC_API_URL environment variable or --api-url is required")
 
   const endpoint = new URL(url)
-  const envHeaders = process.env.FOC_API_HEADERS
-  const differentOrigin = envHeaders !== undefined && envUrl && new URL(envUrl).origin !== endpoint.origin
-  const headers = parseApiHeaders(differentOrigin ? undefined : envHeaders, headerFlags)
+  const useEnvHeaders = envUrl === undefined || URL.parse(envUrl)?.origin === endpoint.origin
+  const headers = parseApiHeaders(useEnvHeaders ? process.env.FOC_API_HEADERS : undefined, headerFlags)
   const transport = new StreamableHTTPClientTransport(endpoint, Array.from(headers).length ? {
     requestInit: { headers },
     fetch: fetchThroughGateway,

@@ -101,7 +101,9 @@ export FOC_API_HEADERS='{"Authorization":"Bearer example-token","X-API-Key":"exa
 foc-observer status
 ```
 
-If `--api-url` overrides `FOC_API_URL` with a different scheme, host or port, the client skips `FOC_API_HEADERS` and sends only the custom headers supplied with `-H`. If `FOC_API_URL` is unset, `FOC_API_HEADERS` applies to the URL supplied with `--api-url`.
+When you pass `--api-url`, the client uses `FOC_API_HEADERS` only if `FOC_API_URL` is unset or has the same scheme, host and port. If `FOC_API_URL` is invalid or points to a different origin, only the custom headers supplied with `-H` apply.
+
+For requests with custom headers, the CLI and proxy report HTTP error codes and omit response bodies that could contain credentials.
 
 For a single command, repeat `-H`. Names are case-insensitive and the last flag for a name overrides earlier flags and the environment value. Prefer injecting secrets through the environment because command arguments can appear in shell history and process lists.
 

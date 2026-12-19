@@ -77,13 +77,19 @@ describe("MCP connection settings", () => {
     ["CLI without FOC_API_URL", createMcpClient, undefined, "Bearer demo", 401],
     ["serve with a different path", serveProxy, "https://example.invalid/api", "Bearer demo", 403],
     ["CLI with a different origin", createMcpClient, "https://example.invalid:8443", null, 401],
+    ["CLI overriding an invalid FOC_API_URL", createMcpClient, "localhost", null, 400],
+    ["serve overriding an empty FOC_API_URL", serveProxy, "", null, 429],
   ] as const)("%s scopes headers and hides gateway errors", async (_, connect, base, authorization, status) => {
     vi.stubEnv("FOC_API_URL", base)
     vi.stubEnv("FOC_API_HEADERS", '{"Authorization":"Bearer demo"}')
     configureMcp("https://example.invalid/", ["X-Api-Key: demo-key"])
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("Invalid key demo-key", { status }))
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("Invalid key demo-key", { status, statusText: "Rejected demo-key" }),
+    )
 
-    await expect(connect()).rejects.toMatchObject({ code: status, message: expect.not.stringContaining("demo-key") })
+    const result = connect()
+    await expect(result).rejects.toMatchObject({ code: status, message: expect.not.stringContaining("demo-key") })
+    await expect(result).rejects.toThrow(`HTTP ${status}`)
     const [url, init] = request.mock.calls[0]
     expect(String(url)).toBe("https://example.invalid/mcp")
     const headers = new Headers(init?.headers)
@@ -92,7 +98,25 @@ describe("MCP connection settings", () => {
     expect(headers.get("content-type")).toBe("application/json")
   })
 
-  test("sends environment headers on tool calls after initialization", async () => {
+  test("keeps custom headers on same-origin redirects and stops at a different origin", async () => {
+    vi.stubEnv("FOC_API_URL", "https://example.invalid")
+    vi.stubEnv("FOC_API_HEADERS", '{"Authorization":"Bearer demo"}')
+    const request = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected redirect"))
+      .mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: "/gateway/mcp" } }))
+      .mockResolvedValueOnce(new Response("Bearer demo", { status: 308, headers: { location: "https://other.invalid/mcp" } }))
+
+    await expect(createMcpClient()).rejects.toMatchObject({ code: 308, message: expect.not.stringContaining("Bearer demo") })
+    expect(request.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://example.invalid/mcp", "https://example.invalid/gateway/mcp",
+    ])
+    for (const [, init] of request.mock.calls) {
+      expect(init?.redirect).toBe("manual")
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer demo")
+    }
+  })
+
+  test.each([200, 405, 502])("handles HTTP %i on tool calls with environment headers", async (status) => {
     vi.stubEnv("FOC_API_URL", "https://example.invalid")
     vi.stubEnv("FOC_API_HEADERS", '{"Authorization":"Bearer demo"}')
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
@@ -100,12 +124,15 @@ describe("MCP connection settings", () => {
       const { method, id, params } = JSON.parse(String(init?.body))
       if (method === "notifications/initialized") return new Response(null, { status: 202 })
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer demo")
+      if (method === "tools/call" && status !== 200) return new Response("Bearer demo", { status })
       const result = method === "initialize"
         ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } }
         : { content: [{ type: "text", text: '{"ok":true}' }] }
       return Response.json({ jsonrpc: "2.0", id, result })
     })
 
-    await expect(callToolAndClose("get_status")).resolves.toEqual({ ok: true })
+    const result = callToolAndClose("get_status")
+    if (status === 200) await expect(result).resolves.toEqual({ ok: true })
+    else await expect(result).rejects.toMatchObject({ code: status, message: expect.not.stringContaining("Bearer demo") })
   })
 })
