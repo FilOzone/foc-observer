@@ -424,9 +424,6 @@ function validateTableRef(node: Record<string, unknown>, cteNames: ReadonlySet<s
 
   const schemaname = node.schemaname as string | undefined
 
-  // Schema-qualified table references are always rejected.
-  // Our event tables are all in the public schema and don't need qualification.
-  // This blocks information_schema.*, pg_catalog.*, and any other schema access.
   if (schemaname) {
     throw new Error(`Schema-qualified table access is not allowed: ${schemaname}.${relname}. Query tables directly by name.`)
   }
@@ -434,7 +431,6 @@ function validateTableRef(node: Record<string, unknown>, cteNames: ReadonlySet<s
   // CTE references appear as RangeVar with the CTE name -- allow them
   if (cteNames.has(relname)) return
 
-  // Allow known event tables from our schema
   if (ALLOWED_TABLES.has(relname)) return
 
   // Reject everything else. This catches system views (pg_roles, pg_user, etc.),

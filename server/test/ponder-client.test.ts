@@ -8,7 +8,7 @@ import { describe, expect, test, vi, beforeAll, beforeEach } from "vitest"
 import { getNetworkConfig } from "../src/networks.js"
 import { InputError } from "../src/inputs.js"
 import { initParser, MAX_ROWS } from "../src/sql-validator.js"
-import { MAX_PG_ROW_BYTES, MAX_RESULT_BYTES, type QueryRoleAttributes, type SqlSizeMetrics } from "../src/ponder-client.js"
+import { MAX_PG_ROW_BYTES, MAX_RESULT_BYTES, type SqlSizeMetrics } from "../src/ponder-client.js"
 
 beforeAll(async () => {
   await initParser()
@@ -44,7 +44,10 @@ vi.mock("pg", () => {
 const { PonderClient, queryRoleProblems } = await import("../src/ponder-client.js")
 
 const QUERY_URL = "postgres://foc_observer_query@database/ponder"
-const QUERY_CONFIG = getNetworkConfig("calibnet", { queryDatabaseUrl: QUERY_URL })
+const QUERY_CONFIG = {
+  ...getNetworkConfig("calibnet", { queryDatabaseUrl: QUERY_URL }),
+  queryDatabaseMode: "strict" as const,
+}
 
 /** Set up a cursor pipeline that returns exactly the number of rows requested. */
 function mockCursorQuery(fields: Array<{ name: string }>, rows: unknown[][]) {
@@ -106,6 +109,20 @@ describe("PonderClient.querySql", () => {
       rowMode: "array",
     }))
     expect(mockRelease).toHaveBeenCalled()
+  })
+
+  test.each(["strict", "relaxed"] as const)("%s executes event queries without publication checks", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode, queryViewsSchema: "events" })
+    mockCursorQuery([{ name: "id" }], [])
+    await reader.querySql("WITH d AS (SELECT id FROM fp_deposit) SELECT id FROM d JOIN tx_meta USING (id)")
+    expect(mockQuery.mock.calls).toEqual([
+      ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"],
+      ["SET LOCAL transaction_timeout = '60s'"],
+      [expect.stringContaining("search_path"), ["events"]],
+      [expect.stringContaining("DECLARE _foc_cursor")],
+      [expect.objectContaining({ text: expect.stringMatching(/^FETCH /) })],
+      ["ROLLBACK"],
+    ])
   })
 
   test("keeps cursor wrapper syntax after a trailing line comment", async () => {
@@ -257,7 +274,8 @@ describe("PonderClient.querySql", () => {
     expect(result.rows).toEqual([{ same: 2, "x; DROP TABLE": 3 }])
   })
 
-  test("EXPLAIN uses direct execution, not cursor", async () => {
+  test.each(["strict", "relaxed"] as const)("%s executes EXPLAIN directly", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode })
     mockQuery
       .mockResolvedValueOnce({}) // BEGIN
       .mockResolvedValueOnce({}) // SET transaction timeout
@@ -268,11 +286,10 @@ describe("PonderClient.querySql", () => {
       })
       .mockResolvedValueOnce({}) // COMMIT
 
-    const result = await client.querySql("EXPLAIN SELECT * FROM fp_deposit")
+    const result = await reader.querySql("EXPLAIN SELECT * FROM fp_deposit")
 
     expect(result.columns).toEqual(["QUERY PLAN"])
     expect(result.rows).toHaveLength(1)
-    // Should NOT have DECLARE/FETCH/CLOSE calls
     expect(mockQuery).toHaveBeenCalledTimes(5)
     expect(mockQuery).toHaveBeenNthCalledWith(4, { text: "EXPLAIN SELECT * FROM fp_deposit", rowMode: "array" })
   })
@@ -320,7 +337,8 @@ describe("PonderClient.queryInternal", () => {
     client = new PonderClient(QUERY_CONFIG)
   })
 
-  test("binds params inside a read-only transaction", async () => {
+  test.each(["strict", "relaxed"] as const)("%s binds params inside a read-only transaction", async queryDatabaseMode => {
+    const reader = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode })
     mockQuery
       .mockResolvedValueOnce({}) // BEGIN
       .mockResolvedValueOnce({}) // SET
@@ -328,8 +346,9 @@ describe("PonderClient.queryInternal", () => {
       .mockResolvedValueOnce({}) // COMMIT
 
     const sql = "SELECT set_id FROM pdp_data_set_created WHERE set_id = $1"
-    const result = await client.queryInternal(sql, ["42"])
+    const result = await reader.queryInternal(sql, ["42"])
 
+    expect(mockQuery).toHaveBeenCalledTimes(4)
     expect(mockQuery).toHaveBeenNthCalledWith(1, "BEGIN TRANSACTION READ ONLY")
     expect(mockQuery).toHaveBeenNthCalledWith(3, sql, ["42"])
     expect(result.rows).toEqual([{ set_id: "42" }])
@@ -353,14 +372,11 @@ describe("query role check", () => {
     rolreplication: false,
     rolbypassrls: false,
     db_create: false,
-    db_temp: false,
-    in_recovery: false,
-    public_temp: false,
-    standard_public_schema: false,
-    member_of: [],
+    unexpected_temp: false,
+    unsafe_memberships: [],
     create_schemas: [],
     usage_schemas: [],
-    read_relations: [],
+    extra_relations: [],
     selectable_views: [],
     views_schema_usage: true,
     owner_exists: true,
@@ -370,52 +386,6 @@ describe("query role check", () => {
 
   test("the provisioned role has no problems", () => {
     expect(queryRoleProblems(RESTRICTED)).toEqual([])
-  })
-
-  test("only a verified shared standby can use the standard PUBLIC grants", () => {
-    const defaults = {
-      ...RESTRICTED, db_temp: true, public_temp: true, in_recovery: true,
-      usage_schemas: ["public"], standard_public_schema: true,
-    }
-    const check = (attrs: QueryRoleAttributes) => queryRoleProblems(attrs, "observer", "shared-standby")
-    expect(queryRoleProblems(defaults, "observer")).toHaveLength(2)
-    expect(check(defaults)).toEqual([])
-    expect(check({ ...defaults, in_recovery: false })).toContain("FOC_DB_MODE requires a PostgreSQL hot standby")
-    expect(check({ ...defaults, public_temp: false })).toEqual(["TEMPORARY on the database"])
-    expect(check({ ...defaults, standard_public_schema: false })).toEqual(["USAGE on schema public"])
-    const stats = { ...defaults, read_relations: ["public.pg_stat_statements:v", "public.pg_stat_statements_info:v"] }
-    expect(check(stats)).toEqual([])
-    expect(check({ ...stats, standard_public_schema: false })).toHaveLength(2)
-    expect(queryRoleProblems(stats, "observer")).toHaveLength(3)
-    expect(check({ ...defaults, usage_schemas: ["public", "ozone"] })).toEqual(["USAGE on schema ozone"])
-    expect(check({ ...defaults, member_of: ["pg_read_all_data"] })).toContain("member of pg_read_all_data")
-    expect(check({ ...defaults, create_schemas: ["public"] })).toContain("CREATE on schema public")
-    expect(check({ ...defaults, read_relations: ["public.other:r"] })).toContain("can read relations public.other:r")
-  })
-
-  test("discards a promoted connection before sending user SQL", async () => {
-    mockQuery.mockReset().mockResolvedValueOnce({ rows: [{ standby: false }] })
-    mockRelease.mockReset()
-    const client = new PonderClient({ ...QUERY_CONFIG, queryDatabaseMode: "shared-standby" })
-    await expect(client.querySql("SELECT 1")).rejects.toThrow(/unavailable/)
-    expect(mockQuery).toHaveBeenCalledTimes(1)
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("pg_is_in_recovery"))
-    expect(mockRelease).toHaveBeenCalledWith(true)
-  })
-
-  test("shared standbys accept only trusted Ponder metadata views in the deployment schema", () => {
-    const metadata = {
-      ...RESTRICTED,
-      in_recovery: true,
-      read_relations: ["observer._ponder_meta:v", "observer._ponder_checkpoint:v"],
-    }
-    const check = (attrs: QueryRoleAttributes) => queryRoleProblems(attrs, "observer", "shared-standby")
-    expect(check(metadata)).toEqual([])
-    expect(queryRoleProblems(metadata, "observer")).toHaveLength(1)
-    expect(check({ ...metadata, invalid_views: ["_ponder_meta"] })).toEqual(["untrusted observer views _ponder_meta"])
-    for (const relation of ["observer._ponder_meta:r", "observer._ponder_other:v", "ozone._ponder_checkpoint:v"]) {
-      expect(check({ ...metadata, read_relations: [relation] })).toEqual([`can read relations ${relation}`])
-    }
   })
 
   test("reports each privilege", () => {
@@ -429,11 +399,10 @@ describe("query role check", () => {
       rolreplication: true,
       rolbypassrls: true,
       db_create: true,
-      db_temp: true,
-      member_of: ["pg_monitor", "pg_read_server_files"],
+      unexpected_temp: true,
+      unsafe_memberships: ["pg_monitor", "pg_read_server_files"],
       create_schemas: ["public"],
       usage_schemas: ["data_v3", "ponder_sync"],
-      read_relations: ["public.fp_deposit:v"],
       invalid_views: ["fp_deposit"],
       write_schemas: ["data_v3", "public"],
     })).toEqual([
@@ -443,10 +412,10 @@ describe("query role check", () => {
       "CREATEDB",
       "REPLICATION",
       "BYPASSRLS",
-      "CREATE on the database",
+      "owns the database or has CREATE on it",
       "TEMPORARY on the database",
       "member of pg_monitor, pg_read_server_files",
-      "CREATE on schema public",
+      "owns or has CREATE on schema public",
       "USAGE on schema data_v3, ponder_sync",
       "untrusted public views fp_deposit",
       "owns or can modify relations in data_v3, public",
@@ -486,7 +455,7 @@ describe("query role check", () => {
     })
     expect(mockQuery).toHaveBeenCalledWith(
       expect.stringContaining("WHERE r.rolname = current_user"),
-      ["public", "ponder", "^data_v[0-9]+$"],
+      ["public", "ponder", "^data_v[0-9]+$", expect.arrayContaining(["fp_deposit"]), false],
     )
   })
 })

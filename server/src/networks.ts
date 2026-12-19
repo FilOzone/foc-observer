@@ -26,7 +26,7 @@ export interface NetworkConfig {
   queryViewsSchema?: string
   querySourceSchemaPattern?: string
   queryIndexerOwner?: string
-  queryDatabaseMode?: "strict" | "shared-standby"
+  queryDatabaseMode?: "strict" | "relaxed"
   rpcUrl: string
   subgraphUrl: string
   contracts: ContractAddresses
@@ -85,8 +85,8 @@ export function getNetworkConfig(
   config.querySourceSchemaPattern = process.env.FOC_DB_SOURCE_SCHEMA_PATTERN
   config.queryIndexerOwner = process.env.FOC_DB_INDEXER_OWNER
   const mode = process.env.FOC_DB_MODE ?? "strict"
-  if (mode !== "strict" && mode !== "shared-standby") {
-    throw new Error("FOC_DB_MODE must be strict or shared-standby.")
+  if (mode !== "strict" && mode !== "relaxed") {
+    throw new Error("FOC_DB_MODE must be strict or relaxed.")
   }
   config.queryDatabaseMode = mode
   config.rpcUrl = overrides?.rpcUrl ?? process.env[`${prefix}RPC_URL`] ?? config.rpcUrl

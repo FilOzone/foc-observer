@@ -92,8 +92,6 @@ function urlHost(url: string): string {
   }
 }
 
-// Caller SQL must run as a role that can only read the configured views. Refuse to
-// start when the role is privileged or cannot be checked.
 for (const [name, client] of ponderClients) {
   const envVar = `FOC_${name.toUpperCase()}_QUERY_DATABASE_URL`
   let check: { role: string; problems: string[] }

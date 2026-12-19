@@ -22,14 +22,9 @@ Caller SELECT results are size-checked before transfer from PostgreSQL. `EXPLAIN
 
 ## Readiness
 
-`GET /ready` returns 200 when every enabled network has all the views in this
-server's event manifest with full SELECT access and passes the startup role
-checks. Within each network, readable views must point to the same source
-schema as the published `_ponder_checkpoint` view. This check uses catalog
-dependencies and requires no SELECT grant on the checkpoint. A mixed
-publication, missing view, unexpected grant or database error returns 503.
-Use `GET /status` for per-network diagnostics. Check RPC calls and checkpoint
-progress separately.
+`GET /ready` returns 200 when every enabled network passes the startup role checks and has full SELECT access to every event view in the server's manifest. Each view must be a direct projection from the same source schema as the published `_ponder_checkpoint` view. The check uses catalog dependencies and requires no SELECT grant on the checkpoint. A mixed publication, missing view, disallowed grant or database error returns 503.
+
+Use `GET /status` for per-network diagnostics. Check RPC calls and checkpoint progress separately.
 
 ## Development
 
@@ -67,7 +62,10 @@ All via environment variables. See `../.env.example` for the full list. Key vari
 - `FOC_ENABLED_NETWORKS`: Comma-separated list of networks served. Defaults to `calibnet,mainnet`. Set `mainnet` or `calibnet` for a single-network deployment.
 - `FOC_LOG_SQL_TEXT`: Defaults to `true`. Set to `false` to omit SQL excerpts and extracted table names. Timing, row counts and result sizes are retained. Failed queries always omit excerpts and table names.
 - `FOC_API_URL`: Required HTTP(S) base URL included in MCP instructions. Supply a URL without credentials, a query string or a fragment. The server checks it before listening.
-- `FOC_CALIBNET_QUERY_DATABASE_URL` / `FOC_MAINNET_QUERY_DATABASE_URL`: Required for the corresponding enabled network. Connections for every query, as the restricted `foc_observer_query` role. The server checks the role at startup and exits unless the connection logged in and runs as `foc_observer_query`, readable relations match the configured policy, and the role has no memberships, application schema creation privileges or write access
+- Set `FOC_CALIBNET_QUERY_DATABASE_URL` or `FOC_MAINNET_QUERY_DATABASE_URL` for each enabled network. Use PostgreSQL 17 or later and log in as `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the published event views.
+- `FOC_DB_MODE` applies to all enabled networks. Both modes reject privileged logins and application write grants, run read-only transactions and use the same event allow-list. Startup and [readiness](#readiness) verify the published views. Queries trust the administrator and indexer to maintain those views between checks.
+  - `strict` (default) requires a dedicated login with no role memberships, temporary-table privileges or application reads beyond the event views. Compose provisions this mode.
+  - `relaxed` allows extra reads on primaries and replicas and accepts the default `PUBLIC` temporary-table grant. Use direct grants or inherit [`pg_read_all_data`](https://www.postgresql.org/docs/17/predefined-roles.html) without admin rights or further memberships. Only grant this role if the login can be trusted with current and future data in every database it can access.
 - `FOC_CALIBNET_RPC_URL` / `FOC_MAINNET_RPC_URL`: Lotus RPC endpoints
 - `BETTERSTACK_CH_USER` / `BETTERSTACK_CH_PASSWORD`: Optional, enables DealBot metrics
 
@@ -80,31 +78,3 @@ Set these on the server process when connecting to an externally provisioned vie
 - `FOC_DB_INDEXER_OWNER`: Optional override for the expected PostgreSQL owner of the views and backing tables. If set, the role must exist at startup. Defaults to `ponder` for `public` and to the view schema's owner for custom schemas.
 
 For FilOzone, set `FOC_DB_VIEWS_SCHEMA=foc-observer` and `FOC_DB_SOURCE_SCHEMA_PATTERN=^foc-observer-[a-z0-9]{1,10}$`. If the views schema has a different owner from the indexer's objects, set `FOC_DB_INDEXER_OWNER=indexer` as well.
-
-Provision `foc_observer_query` with `USAGE` on the views schema and `SELECT` on the allowed views before starting the server. The startup check uses the role's effective privileges, including privileges inherited from PostgreSQL's `PUBLIC` role.
-
-### Shared PostgreSQL hot standbys
-
-`FOC_DB_MODE` defaults to `strict`. Select `shared-standby` only for physical
-read replicas. Startup and every pool checkout require PostgreSQL to be in
-recovery. A promoted connection is discarded. A primary with read-only
-transactions does not qualify.
-
-This mode accepts the default `PUBLIC` temporary-table privilege because hot
-standbys prohibit temporary tables. With a custom views schema it also accepts
-default `USAGE` on `public` when that schema is empty or contains only the
-superuser-owned `pg_stat_statements` extension and its members. Default
-privilege records do not count as schema objects. The database login can
-see the extension's two statistics views. Neither view is exposed through
-the SQL validator or table discovery. Keep the login scoped to the replica
-service and verify its server certificate.
-
-For a dedicated custom views schema, the publisher can set default SELECT
-grants so Ponder can recreate views without manual reauthorization. The
-database login will also gain access to future tables and views created
-there by that publisher. Keep unrelated data outside the publication schema.
-
-In this mode the two Ponder views `_ponder_meta` and `_ponder_checkpoint` may
-be readable if they pass the same owner and direct-projection checks as event
-views. Neither is a valid MCP or REST SQL target. Other unexpected readable
-relations fail startup and readiness.
